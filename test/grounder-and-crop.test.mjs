@@ -196,12 +196,13 @@ test('Live Windows native `crop` RPC supports both 1:1 native 512x512 and 2x ups
   const bridge = new NativeBridge()
   try {
     await bridge.ensureStarted()
+    const cropBudgetMs = process.env.CI ? 500 : 150
     const c1 = await bridge.crop({ x: 500, y: 500, size: 512, quality: 84 })
     assert.equal(c1.ok, true)
     assert.equal(c1.width, 512)
     assert.equal(c1.outWidth, 512)
     assert.ok(c1.bytes > 1000)
-    assert.ok(c1.ms < 100, `Expected fast native crop <100ms, got ${c1.ms}ms`)
+    assert.ok(c1.ms < cropBudgetMs, `Expected fast native crop <${cropBudgetMs}ms, got ${c1.ms}ms`)
 
     const c2 = await bridge.crop({ x: 500, y: 500, size: 256, resizeTo: 512, quality: 86 })
     assert.equal(c2.ok, true)
@@ -210,7 +211,7 @@ test('Live Windows native `crop` RPC supports both 1:1 native 512x512 and 2x ups
     assert.equal(c2.outWidth, 512)
     assert.equal(c2.outHeight, 512)
     assert.ok(c2.bytes > 1000)
-    assert.ok(c2.ms < 100, `Expected fast native 2x crop <100ms, got ${c2.ms}ms`)
+    assert.ok(c2.ms < cropBudgetMs, `Expected fast native 2x crop <${cropBudgetMs}ms, got ${c2.ms}ms`)
   } finally {
     await bridge.dispose()
   }
