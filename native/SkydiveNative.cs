@@ -611,6 +611,9 @@ namespace SkydiveNative
                 case "capture":
                     return HandleCapture(req);
 
+                case "crop":
+                    return HandleCrop(req);
+
                 case "hash":
                     return HandleFastHash(req);
 
@@ -1306,14 +1309,71 @@ namespace SkydiveNative
             };
         }
 
+        private static Dictionary<string, object> HandleCrop(Dictionary<string, object> req)
+        {
+            var sw = Stopwatch.StartNew();
+            if (_lastMonitorBounds.IsEmpty)
+            {
+                IntPtr fg; string t, p;
+                ResolveTargetScreen(out fg, out t, out p);
+            }
+            Rectangle bounds = _lastMonitorBounds;
+            int normX = ClampNorm(GetInt(req, "x", 500));
+            int normY = ClampNorm(GetInt(req, "y", 500));
+            int size = Math.Max(160, Math.Min(1024, GetInt(req, "size", 512)));
+            long quality = Math.Max(40, Math.Min(95, GetInt(req, "quality", 82)));
+
+            int cw = Math.Min(size, bounds.Width);
+            int ch = Math.Min(size, bounds.Height);
+            int cx = (int)Math.Round((normX / 1000.0) * Math.Max(1, bounds.Width - 1));
+            int cy = (int)Math.Round((normY / 1000.0) * Math.Max(1, bounds.Height - 1));
+            int relLeft = Math.Max(0, Math.Min(bounds.Width - cw, cx - cw / 2));
+            int relTop = Math.Max(0, Math.Min(bounds.Height - ch, cy - ch / 2));
+
+            byte[] jpegBytes;
+            IntPtr desktopDc = GetDC(IntPtr.Zero);
+            IntPtr memDc = CreateCompatibleDC(desktopDc);
+            IntPtr hBitmap = CreateCompatibleBitmap(desktopDc, cw, ch);
+            IntPtr oldObj = SelectObject(memDc, hBitmap);
+            try
+            {
+                BitBlt(memDc, 0, 0, cw, ch, desktopDc, bounds.Left + relLeft, bounds.Top + relTop, SRCCOPY);
+                using (var bmp = Image.FromHbitmap(hBitmap))
+                {
+                    jpegBytes = EncodeJpeg(bmp, quality);
+                }
+            }
+            finally
+            {
+                SelectObject(memDc, oldObj);
+                DeleteObject(hBitmap);
+                DeleteDC(memDc);
+                ReleaseDC(IntPtr.Zero, desktopDc);
+            }
+            sw.Stop();
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "left", relLeft },
+                { "top", relTop },
+                { "width", cw },
+                { "height", ch },
+                { "monitorW", bounds.Width },
+                { "monitorH", bounds.Height },
+                { "bytes", jpegBytes.Length },
+                { "jpegBase64", Convert.ToBase64String(jpegBytes) },
+                { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
+            };
+        }
+
         private static Dictionary<string, object> HandleCapture(Dictionary<string, object> req)
         {
             var swTotal = Stopwatch.StartNew();
-            int maxWidth = Math.Max(320, Math.Min(1920, GetInt(req, "maxWidth", 1024)));
-            long quality = Math.Max(30, Math.Min(95, GetInt(req, "quality", 65)));
+            int maxWidth = Math.Max(320, Math.Min(1920, GetInt(req, "maxWidth", 1280)));
+            long quality = Math.Max(30, Math.Min(95, GetInt(req, "quality", 68)));
             bool includeUia = GetBool(req, "includeUia", true);
             bool includeZoom = GetBool(req, "includeZoom", false);
-            bool includeGrid = GetBool(req, "includeGrid", true);
+            bool includeGrid = GetBool(req, "includeGrid", false);
             bool includeSom = GetBool(req, "includeSom", true);
             int uiaMaxNodes = Math.Max(5, Math.Min(80, GetInt(req, "uiaMaxNodes", 48)));
             int uiaBudgetMs = Math.Max(15, Math.Min(250, GetInt(req, "uiaBudgetMs", 55)));

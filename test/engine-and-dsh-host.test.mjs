@@ -594,12 +594,12 @@ test('Live Windows native daemon smoke test (compile + ping + capture)', async (
     assert.ok(ready.pid > 0)
     const p = await bridge.ping()
     assert.equal(p.ok, true)
-    const cap = await bridge.capture({ maxWidth: 1024, quality: 65, includeUia: true, uiaBudgetMs: 55 })
+    const cap = await bridge.capture({ maxWidth: 1280, quality: 68, includeUia: true, uiaBudgetMs: 55 })
     assert.equal(cap.ok, true)
-    assert.equal(cap.hasGrid, true)
+    assert.equal(cap.hasGrid, false)
     assert.ok(cap.virtualDesktop && cap.virtualDesktop.count >= 1 && cap.virtualDesktop.index >= 1)
     assert.ok(cap.bytes > 1000)
-    assert.ok(cap.width <= 1024)
+    assert.ok(cap.width <= 1280)
   } finally {
     await bridge.dispose()
   }
