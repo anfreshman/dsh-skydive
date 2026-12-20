@@ -743,3 +743,91 @@ test('Soft Barge-in ignores ambient filler speech with ZERO interruption while r
 
   await engine.dispose()
 })
+
+test('Streaming clause pipeline: speculative warmup (0 extra capture), non-blocking planner, zero-abort hot-inject steer, and rolling RECENT_CONTEXT', async () => {
+  // 1. Speculative Warmup + 非阻塞异步 Planner（Planner 延迟 350ms，但 Step 1 必须在 <150ms 内抢跑动手！）
+  const fakeNative = new FakeNative([
+    { foreground: { process: 'explorer', title: 'Desktop', focusIsPassword: false } },
+    { foreground: { process: 'Feishu', title: '飞书', focusIsPassword: false } },
+    { foreground: { process: 'Feishu', title: '飞书 - 产品群', focusIsPassword: false } },
+  ])
+  let step1ActionTs = 0
+  let plannerDoneTs = 0
+  const host = createFakeHost({
+    llmChunksByCall: [
+      // Step 1: 立即点击飞书并附带 90ms 尾段流，让热注入子句在中途到达
+      [
+        { type: 'text-delta', text: 'c 200 980\n', delayMs: 5 },
+        { type: 'text-delta', text: 'done 已打开飞书\n', delayMs: 80 },
+      ],
+      // Step 2: 吸收热注入的后续子句完成点第一个群
+      [
+        { type: 'text-delta', text: 'c 180 220\ndone 已打开飞书并点开第一个群\n' },
+      ],
+      // Clause #2（独立续句）: 收到 RECENT_CONTEXT 继续输入
+      [
+        { type: 'text-delta', text: 't 你好\ndone 已输入你好\n' },
+      ],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, {
+    native: fakeNative,
+    planLlmImpl: async () => {
+      await new Promise((r) => setTimeout(r, 350))
+      plannerDoneTs = performance.now()
+      return JSON.stringify(['打开飞书', '选第一个群聊', '输入你好'])
+    },
+    voiceInterpretImpl: async () => JSON.stringify({
+      intent: 'steer',
+      newGoal: '',
+      steer: '接着点一下左边的第一个群聊',
+      reply: '收到，打开后顺手点第一个群～',
+    }),
+  })
+  engine.on('event', (ev) => {
+    if (ev.type === 'log' && ev.data?.kind === 'act' && !step1ActionTs) {
+      step1ActionTs = performance.now()
+    }
+  })
+
+  // 开口 140ms 触发预采屏
+  const warm = await engine.warmupSpeculativeFrame()
+  assert.equal(warm.ok, true)
+  assert.equal(warm.warmed, true)
+  assert.equal(fakeNative.capIdx, 1)
+
+  const tStart = performance.now()
+  const run1 = await engine.start('帮我打开飞书，然后准备看消息并处理后续几步任务')
+  // Step 1 复用预采帧，启动瞬间不重复采屏
+  await new Promise((r) => setTimeout(r, 30))
+  assert.ok(step1ActionTs > 0, 'Step 1 should have already executed first action without waiting 350ms for planner')
+  assert.ok((step1ActionTs - tStart) < 200, `Step 1 should not be blocked by slow planner, took ${step1ActionTs - tStart}ms`)
+
+  // 运行中热注入子句 steer：绝不 abort 正在进行的 Step 1 流！
+  const hot = await engine.handleVoiceText('顺便帮我点一下左边的第一个群聊')
+  assert.equal(hot.ok, true)
+  assert.equal(hot.intent, 'steer')
+  assert.equal(hot.hotInjected, true)
+  assert.equal(host.llmCalls[0].signal.aborted, false)
+
+  const snap1 = await run1.promise
+  assert.equal(snap1.status, 'completed')
+  assert.ok(plannerDoneTs === 0 || step1ActionTs < plannerDoneTs, 'Step 1 action must fire BEFORE slow planner resolves')
+  // Step 2 必须收到 LIVE_USER_VOICE 且 Step 1 的 done 被推迟以承接热注入子句
+  const prompt2 = host.llmCalls[1].messages[0].content.at(-1).text
+  assert.match(prompt2, /LIVE_USER_VOICE.*接着点一下左边的第一个群聊/)
+  assert.ok(snap1.history.some((h) => h.kind === 'voice_hot_inject'))
+  assert.ok(snap1.history.some((h) => h.kind === 'defer_done_for_voice'))
+
+  // 2. 上一段完成后，紧接着说下一句（Clause #2）：必须自动带上 RECENT_CONTEXT 连贯上下文！
+  const run2 = await engine.handleVoiceText('输入你好')
+  assert.equal(run2.ok, true)
+  assert.equal(run2.intent, 'start')
+  const snap2 = await engine._runPromise
+  assert.equal(snap2.status, 'completed')
+  const prompt3 = host.llmCalls[2].messages[0].content.at(-1).text
+  assert.match(prompt3, /RECENT_CONTEXT: Just finished "帮我打开飞书/)
+
+  await engine.dispose()
+})
