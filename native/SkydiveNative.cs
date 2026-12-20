@@ -1320,8 +1320,9 @@ namespace SkydiveNative
             Rectangle bounds = _lastMonitorBounds;
             int normX = ClampNorm(GetInt(req, "x", 500));
             int normY = ClampNorm(GetInt(req, "y", 500));
-            int size = Math.Max(160, Math.Min(1024, GetInt(req, "size", 512)));
-            long quality = Math.Max(40, Math.Min(95, GetInt(req, "quality", 82)));
+            int size = Math.Max(160, Math.Min(1440, GetInt(req, "size", 512)));
+            int resizeTo = Math.Max(0, Math.Min(1280, GetInt(req, "resizeTo", 0)));
+            long quality = Math.Max(40, Math.Min(95, GetInt(req, "quality", 84)));
 
             int cw = Math.Min(size, bounds.Width);
             int ch = Math.Min(size, bounds.Height);
@@ -1330,14 +1331,32 @@ namespace SkydiveNative
             int relLeft = Math.Max(0, Math.Min(bounds.Width - cw, cx - cw / 2));
             int relTop = Math.Max(0, Math.Min(bounds.Height - ch, cy - ch / 2));
 
+            int outW = cw;
+            int outH = ch;
+            if (resizeTo > 0 && Math.Max(cw, ch) != resizeTo)
+            {
+                double scale = resizeTo / (double)Math.Max(1, Math.Max(cw, ch));
+                outW = Math.Max(1, (int)Math.Round(cw * scale));
+                outH = Math.Max(1, (int)Math.Round(ch * scale));
+            }
+
             byte[] jpegBytes;
             IntPtr desktopDc = GetDC(IntPtr.Zero);
             IntPtr memDc = CreateCompatibleDC(desktopDc);
-            IntPtr hBitmap = CreateCompatibleBitmap(desktopDc, cw, ch);
+            IntPtr hBitmap = CreateCompatibleBitmap(desktopDc, outW, outH);
             IntPtr oldObj = SelectObject(memDc, hBitmap);
             try
             {
-                BitBlt(memDc, 0, 0, cw, ch, desktopDc, bounds.Left + relLeft, bounds.Top + relTop, SRCCOPY);
+                if (outW == cw && outH == ch)
+                {
+                    BitBlt(memDc, 0, 0, cw, ch, desktopDc, bounds.Left + relLeft, bounds.Top + relTop, SRCCOPY);
+                }
+                else
+                {
+                    SetStretchBltMode(memDc, HALFTONE);
+                    SetBrushOrgEx(memDc, 0, 0, IntPtr.Zero);
+                    StretchBlt(memDc, 0, 0, outW, outH, desktopDc, bounds.Left + relLeft, bounds.Top + relTop, cw, ch, SRCCOPY);
+                }
                 using (var bmp = Image.FromHbitmap(hBitmap))
                 {
                     jpegBytes = EncodeJpeg(bmp, quality);
@@ -1358,6 +1377,8 @@ namespace SkydiveNative
                 { "top", relTop },
                 { "width", cw },
                 { "height", ch },
+                { "outWidth", outW },
+                { "outHeight", outH },
                 { "monitorW", bounds.Width },
                 { "monitorH", bounds.Height },
                 { "bytes", jpegBytes.Length },
