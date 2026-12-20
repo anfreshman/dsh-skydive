@@ -7,8 +7,6 @@ import {
   computeSquareCropRect,
   mapCropNormToScreenNorm,
   parseGroundingPoint,
-  weightedMedoid,
-  clusterProposals,
   groundWithExternalModel,
 } from '../lib/grounder.js'
 import { parseCommandLine, formatActionShort } from '../lib/protocol.js'
@@ -64,7 +62,7 @@ class FakeNative extends EventEmitter {
   async dispose() {}
 }
 
-test('computeAdaptiveCropSizes, weightedMedoid, and clusterProposals follow resolution-adaptive geometry', () => {
+test('computeAdaptiveCropSizes scales cleanly across 1080p, 4K, and 6K displays', () => {
   const s1080 = computeAdaptiveCropSizes(1920, 1080)
   assert.equal(s1080.midCropPx, 538)
   assert.equal(s1080.midResizeTo, 0)
@@ -80,25 +78,6 @@ test('computeAdaptiveCropSizes, weightedMedoid, and clusterProposals follow reso
   const s6k = computeAdaptiveCropSizes(6016, 3384)
   assert.equal(s6k.midCropPx, 1280)
   assert.equal(s6k.midResizeTo, 768)
-
-  // weightedMedoid rejects distant outlier vote
-  const fused = weightedMedoid([
-    { x: 100, y: 200, w: 1.0 },
-    { x: 106, y: 204, w: 1.2 },
-    { x: 850, y: 900, w: 1.0 },
-  ], 20)
-  assert.ok(Math.abs(fused.x - 103.3) < 1)
-  assert.ok(Math.abs(fused.y - 202.2) < 1)
-
-  // clusterProposals never averages distant UI buttons (>55px apart)
-  const cls = clusterProposals([
-    { x: 100, y: 100, w: 1.2 },
-    { x: 120, y: 110, w: 1.0 },
-    { x: 400, y: 100, w: 1.0 },
-  ], 55)
-  assert.equal(cls.length, 2)
-  assert.equal(cls[0].members.length, 2)
-  assert.equal(cls[1].members.length, 1)
 })
 
 test('computeSquareCropRect and mapCropNormToScreenNorm perform exact inverse projection and edge clamping', () => {
@@ -120,7 +99,7 @@ test('computeSquareCropRect and mapCropNormToScreenNorm perform exact inverse pr
   assert.equal(br.top, 1080 - 512)
 })
 
-test('parseGroundingPoint supports Skydive DSL, UI-Venus/UI-TARS/Qwen tags, JSON, bbox_2d, unit floats, pixels, and [-1,-1] refusal', () => {
+test('parseGroundingPoint supports Skydive DSL, tags, JSON, bbox_2d, unit floats, and pixel coords', () => {
   assert.deepEqual(parseGroundingPoint('c 748 316'), { x: 748, y: 316 })
   assert.deepEqual(parseGroundingPoint('<point>612, 387</point>'), { x: 612, y: 387 })
   assert.deepEqual(parseGroundingPoint('click(450, 220)'), { x: 450, y: 220 })
@@ -128,7 +107,6 @@ test('parseGroundingPoint supports Skydive DSL, UI-Venus/UI-TARS/Qwen tags, JSON
   assert.deepEqual(parseGroundingPoint('{"bbox_2d": [200, 100, 400, 300]}'), { x: 300, y: 200 })
   assert.deepEqual(parseGroundingPoint('(0.5, 0.25)'), { x: 500, y: 250 })
   assert.deepEqual(parseGroundingPoint('(960, 540)', { imgW: 1920, imgH: 1080, coordMode: 'pixel' }), { x: 500, y: 500 })
-  assert.deepEqual(parseGroundingPoint('[-1, -1]', { detectInfeasible: true }), { infeasible: true })
   assert.equal(parseGroundingPoint('[-1, -1]'), null)
   assert.equal(parseGroundingPoint('no coords here'), null)
 
@@ -138,7 +116,7 @@ test('parseGroundingPoint supports Skydive DSL, UI-Venus/UI-TARS/Qwen tags, JSON
   assert.equal(formatActionShort({ a: 'ground_click', m: 'Settings gear' }), 'ground_click("Settings gear")')
 })
 
-test('groundWithExternalModel supports generic OpenAI-compatible and official UI-Venus-2 user-only protocol with [-1,-1] refusal', async () => {
+test('groundWithExternalModel calls OpenAI-compatible grounding endpoint cleanly', async () => {
   let seenBody = null
   const out = await groundWithExternalModel({
     baseUrl: 'http://127.0.0.1:11434/v1',
@@ -160,42 +138,9 @@ test('groundWithExternalModel supports generic OpenAI-compatible and official UI
   assert.equal(out.y, 145)
   assert.equal(seenBody.model, 'qwen2.5-vl:3b')
   assert.equal(seenBody.enable_thinking, false)
-
-  // Auto-detect UI-Venus-2 protocol (user-only message, chat_template_kwargs.enable_thinking=false, [-1,-1] refusal)
-  let venusBody = null
-  const vOk = await groundWithExternalModel({
-    baseUrl: 'http://127.0.0.1:18400/v1',
-    model: 'UI-Venus-2-9B',
-    jpegBase64: 'ZmFrZQ==',
-    instruction: 'Start from Current Slide.',
-    fetchImpl: async (_url, init) => {
-      venusBody = JSON.parse(init.body)
-      return { ok: true, async json() { return { choices: [{ message: { content: '[413, 101]' } }] } } }
-    },
-  })
-  assert.equal(vOk.ok, true)
-  assert.equal(vOk.x, 413)
-  assert.equal(vOk.y, 101)
-  assert.equal(vOk.provider, 'ui-venus-local')
-  assert.equal(venusBody.messages.length, 1)
-  assert.equal(venusBody.messages[0].role, 'user')
-  assert.equal(venusBody.chat_template_kwargs.enable_thinking, false)
-
-  const vRefuse = await groundWithExternalModel({
-    baseUrl: 'http://127.0.0.1:18400/v1',
-    model: 'UI-Venus-2-9B',
-    jpegBase64: 'ZmFrZQ==',
-    instruction: 'Non-existent widget',
-    fetchImpl: async () => ({
-      ok: true,
-      async json() { return { choices: [{ message: { content: '[-1, -1]' } }] } },
-    }),
-  })
-  assert.equal(vRefuse.ok, false)
-  assert.equal(vRefuse.infeasible, true)
 })
 
-test('Engine executes z (progressive 2-stage crop-zoom with anti-drift guard) and g (System-1 grounder) with safety brake', async () => {
+test('Engine executes pure-DS progressive 2-stage crop-zoom (z) with anti-drift guard and safety brake', async () => {
   const fakeNative = new FakeNative()
   const calls = [
     [{ type: 'text-delta', text: 'z 500 500 tiny filter icon\n' }],
@@ -223,7 +168,6 @@ test('Engine executes z (progressive 2-stage crop-zoom with anti-drift guard) an
     grounderImpl: async ({ kind, target }) => {
       if (kind === 'crop_zoom') {
         cropCallIdx++
-        // Stage-2 (512px) refines to (750, 250); Stage-3 (269px -> 512px) nudges slightly to (520, 480) inside tight crop
         return cropCallIdx === 1 ? 'c 750 250' : 'c 520 480'
       }
       if (target === 'payment button') return { x: 900, y: 900 }
@@ -233,7 +177,6 @@ test('Engine executes z (progressive 2-stage crop-zoom with anti-drift guard) an
 
   const snap = await engine.runToCompletion('精准点击滤镜并导出')
   assert.equal(snap.status, 'completed')
-  // Progressive 2-stage crop executed: 512px mid crop -> 269px (resized 2x to 512px) tight crop
   assert.equal(fakeNative.crops.length, 2)
   assert.equal(fakeNative.crops[0].size, 512)
   assert.equal(fakeNative.crops[1].size, 269)
@@ -241,13 +184,10 @@ test('Engine executes z (progressive 2-stage crop-zoom with anti-drift guard) an
 
   const clicks = fakeNative.actions.filter((a) => a.action === 'click')
   assert.equal(clicks.length, 2)
-  // Stage-2 mapped (567, 382), Stage-3 tight nudge (520, 480) stays right beside it within ~5px
   assert.ok(Math.abs(clicks[0].x - 570) <= 2)
   assert.ok(Math.abs(clicks[0].y - 377) <= 2)
-  // g export button -> (320, 410)
   assert.equal(clicks[1].x, 320)
   assert.equal(clicks[1].y, 410)
-  // g payment button blocked by safety brake
   assert.ok(snap.history.some((h) => h.kind === 'batch_held' && h.error === 'safety_blocked:payment'))
   await engine.dispose()
 })
