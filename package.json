@@ -1,7 +1,7 @@
 {
   "name": "dsh-skydive",
   "version": "0.1.0",
-  "description": "Ultra-fast Skydive-style real-time desktop computer-use plugin for DeepSeek Harness (thinking disabled, streaming micro-actions, native Win32 daemon, instant physical preemption & safety brake).",
+  "description": "Full-duplex real-time Skydive desktop agent & voice pet plugin for DeepSeek Harness (pure-DS dual-speed execution + low-think reflector, live UIA state & progressive crop-zoom, cross-app Computer Memory, proactive zero-token screen watch, and <1ms safety brake).",
   "type": "module",
   "main": "lib/index.js",
   "bin": {
@@ -21,7 +21,7 @@
     "cordis.patch.yml",
     "docs",
     "README.md",
-    "README.zh-CN.md",
+    "README.en.md",
     "LICENSE"
   ],
   "scripts": {

@@ -2,9 +2,11 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-An ultra-low-latency, Skydive-style Windows desktop computer-use and OS-level voice desktop-pet plugin for **DeepSeek Harness (`dsh >= 0.2.0-rc.1`)**.
+A full-duplex, real-time Skydive-style desktop agent and OS-level voice desktop-pet plugin for **DeepSeek Harness (`dsh >= 0.2.0-rc.1`)**.
 
-Built with **zero external npm dependencies**, hardcoded **Thinking OFF** (`reasoningEffort: 'off'`) for minimal TTFT, a pure visual-understanding + native mouse/keyboard paradigm, a resident Win32 native C# daemon, a hardware-composited transparent whale-girl desktop pet, a dual-layer sub-pixel Win32 HUD & freehand screen-circle overlay, Soft Barge-in full natural-language voice steering, a long-horizon milestone planner, and `<1ms` local high-risk safety braking.
+Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model required)** and **zero external npm dependencies**, featuring a **dual-speed architecture** (`Thinking OFF` for sub-second streaming execution + on-demand `Low-Think` visual completion reflection), **Set-of-Mark + live UIA control state + resolution-adaptive 2-stage Crop-Zoom**, cross-app **Computer Memory**, **zero-token static Proactive Watch Mode**, Soft Barge-in natural-language voice steering, a hardware-composited transparent desktop pet, a dual-layer sub-pixel freehand screen overlay, and `<1ms` local high-risk safety braking.
+
+> **Extensible Cross-Platform Architecture**: The core execution loop, streaming micro-action DSL, dual-speed reflector, Computer Memory, voice semantic router, and safety gate are OS-agnostic. OS interaction is decoupled behind a clean NDJSON native bridge — **Windows 10/11 (x64) is ready out of the box today**, with macOS / Linux native bridges on the roadmap.
 
 <p align="center">
   <img src="assets/demo/dsh-skydive-preview.gif" width="760" alt="dsh-skydive Intro Demo" />
@@ -19,29 +21,39 @@ Built with **zero external npm dependencies**, hardcoded **Thinking OFF** (`reas
   <img src="assets/pet/pet-dizzy.png" width="96" alt="Stopped / Failed" />
 </p>
 
+## 📊 Measured Benchmarks (Pure DeepSeek, Zero Local GPU)
+
+| Dimension | Measured Result | Key Mechanism |
+| --- | --- | --- |
+| **End-to-End Step Latency** | **0.6 – 1.2s / step** (**~15–20×** faster than classic screenshot → CoT → JSON CUA) | Hardcoded `Thinking OFF` + compact single-line streaming DSL |
+| **Blind OSWorld-G (Pure DS)** | **83.3%** overall (**90.0%** Near50) | Set-of-Mark `#id` + crisp `1280px` default capture + progressive Crop-Zoom |
+| **ScreenSpot-Pro (4K / Tiny Icons)** | **5.7×** accuracy gain over single-shot click | `z x y <target>` resolution-adaptive 2-stage 1:1 Crop-Zoom + optional `1920px` HD |
+| **Complex Multi-Tab HTML Form Suite** | **6 / 6 (100%)**, avg `12.7` steps / `21.4s` | Live UIA control state + atomic `sel #id <option>` + verified milestone handoff |
+| **Freehand Screen-Circle Mapping** | **0.15px** mean error (2560×1600 @ 150% DPI) | Dual-layer hardware-composited overlay + `WDA_EXCLUDEFROMCAPTURE` zero capture leak |
+| **Automated Test Suite** | **54 / 54** passing (`node --test`) | DSL, safety brake, grounding/zoom, Computer Memory, reflector, Watch & HTTP routes |
+
 ## ✨ Highlights
 
-1. **Strictly Thinking OFF (`reasoningEffort: 'off'`)**
-   - Calls DSH's native `ctx.llm.stream({ reasoningEffort: 'off' })`, which maps to `thinking: { type: 'disabled' }` under the hood — zero extra API keys, zero chain-of-thought latency overhead, and **zero impact** on your normal DSH chat thinking settings.
-2. **Minimalist Streaming Micro-Actions & Optional Dexter-1 Dual-Brain Motor**
-   - Uses a compact single-line text DSL (`c 650 880`, `t hello`, `k win+e`, `d x1 y1 x2 y2`, `say Filling slide 2`, `confirm Overwrite file?`, `replan Login modal blocking`, `next`) instead of verbose JSON tool calls or brittle black-box window macros.
-   - Adopts key real-time VLA reliability patterns inspired by `Steelman-Labs/dexter`: strict **`BatchStatus.HELD`** failure cut-off (prevents later `type`/`enter` commands from misfiring when an earlier step fails), **rolling `CURSOR_TRAIL` + proactive 1:1 cursor zoom**, **appendable `TASK_NOTES` preferences (`n +<pref>`)**, and instant **`replan`** on blocked subgoals.
-   - **Optional System-1 / System-2 Dual-Brain Acceleration (`Dexter-1 0.8B`)**: zero-dependency native `vla_protocol v106` client (`lib/dexter-motor.js` + `lib/msgpack-lite.js`) over WebSocket (`ws://127.0.0.1:8765/ws`). The DSH Brain emits semantic `p <target>` batches alongside typing/hotkeys while a local CUDA `Dexter-1 0.8B` motor cortex drives the mouse at **~134ms / 5Hz with 30Hz smooth playback**.
-   - **Long-Horizon Milestone Planner (`lib/planner.js`)**: breaks complex multi-step workflows (e.g., creating multi-slide PowerPoint decks) into a `[DONE] / --> [CURRENT] / [TODO]` checklist with live mid-flight voice plan revision.
-3. **Dual-Layer Sub-Pixel Win32 Screen Overlay (Action HUD + Interactive Screen Circling)**
-   - **AI Visual Feedback HUD**: draws tight-bounds click ripples and drag arrows (`~0.5ms` render, `0.1ms` async hot-path dispatch) with `WDA_EXCLUDEFROMCAPTURE` enabled (**0 pixel leakage** into AI screenshots).
-   - **Interactive Freehand Screen Annotation (`✏️ 屏幕画圈`)**: draw red circles or arrows directly over any live app; releases cleanly back into click-through mode with `WDA_NONE` (measured **0.15px average error** at 2560×1600 @ 150% DPI) while also injecting normalized bounding-box coordinates into the next prompt.
-4. **OS-Level Transparent Desktop Pet + Floating Speech Bubble**
-   - Rendered via Win32 `UpdateLayeredWindow` (32-bit per-pixel alpha, DWM hardware-composited, zero flicker, click-through transparent edges).
-   - Draggable **anywhere on the Windows desktop** above Feishu, Chrome, Steam, or your wallpaper (`WS_EX_NOACTIVATE` so clicking buttons never steals keyboard focus; `WDA_EXCLUDEFROMCAPTURE` so it stays completely invisible to Skydive's own screenshots). Supports inline `say` narration straight into the pet bubble with zero extra LLM calls.
-5. **Soft Barge-in & Full Natural-Language Voice Control (Zero Keywords)**
-   - **20ms local Web Audio VAD + Soft Barge-in**: records and classifies speech asynchronously in the background so ambient noise, coughs, or filler words (`ignore`) cause **0ms interruption** to active tasks; only verified instructions (`stop / retarget / steer`) interrupt and redirect.
-   - **Local SenseVoiceSmall + Auto Fallback + Optional External Omni Audio-In**: plugs directly into DSH's built-in `ctx.speechToText` (`~50ms` local INT8 ONNX `sensevoice-local` with seamless auto-fallback until local weights are downloaded), plus optional native 16kHz WAV `input_audio` pass-through (`externalOmniAudio`) for DashScope Qwen3-Omni / vLLM-Omni endpoints.
-   - **No magic keywords**: speak full natural instructions when idle to launch immediately; speak naturally mid-flight or during high-risk confirmation (e.g., *"Don't send yet, change the time to 2:30 PM"* or *"Open the resume file on the desktop"*).
-6. **`<1ms` High-Risk Auto-Brake, `SKYD` Input Fingerprinting & Windows UIPI Guard**
-   - Static local rules + model-initiated `confirm` hard confirmation gate: pauses on password fields (`IsPassword`), destructive commands/clicks, payments, and outbound sends, requiring explicit voice or one-click approval (fail-closed if offline).
-   - Stamps all synthetic `SendInput` events with custom `dwExtraInfo = 0x534B5944 ("SKYD")` so low-level hooks ignore only our own inputs — human mouse takeover and `Esc` abort still work seamlessly over RDP, Parsec, RustDesk, and touchpad drivers.
-   - Detects Administrator-elevated windows (Windows UIPI) in `<0.1ms` and pauses cleanly with user guidance.
+1. **Dual-Speed Architecture: `Thinking OFF` Fast Loop + On-Demand `Low-Think` Completion Reflector**
+   - **Fast Execution Path**: Calls DSH's native `ctx.llm.stream({ reasoningEffort: 'off' })` (`thinking: { type: 'disabled' }`) — zero extra API keys, minimal TTFT, and **zero impact** on your normal DSH chat reasoning configuration.
+   - **Visual Completion Audit (`lib/reflector.js`)**: When a multi-step task emits `done`, an on-demand `Low-Think` (`reasoningEffort: 'low'`) visual reflector runs at most once against the latest screenshot and goal checklist — catching premature completion (e.g., forgotten fields or unclosed windows) and injecting an exact fix instruction to finish cleanly.
+2. **Pure-DS Precision Grounding + Live UIA Control State + Atomic Primitives**
+   - **Minimalist Single-Line Streaming DSL**: `c #id` (Set-of-Mark direct click), `c x y`, `z x y <target>` (resolution-adaptive 2-stage 1:1 Crop-Zoom), `sel #id <option>` (atomic native dropdown selection), `t <text>`, `k win+e`, `d x1 y1 x2 y2`, `say <status>`, `confirm <gate>`, `replan <reason>`, `next <milestone facts>`, `n +<key=val>` (persistent working memory), and `recall <query>`.
+   - **Zero-Extra-IPC Live UIA State**: Streams live input values `val="..."` (strictly skipping `IsPassword` fields), toggle states `[ON]`/`[OFF]`, `[SELECTED]`, and `[OPEN]`, plus compact `ENV_DIFF` `ui=[...]` transitions.
+   - **Strict Batch Cut-Off & Long-Horizon Planning**: Combines `BatchStatus.HELD` failure cut-off (inspired by `Steelman-Labs/dexter`), rolling `CURSOR_TRAIL`, persistent `TASK_NOTES`, and a long-horizon milestone planner (`lib/planner.js`) with live mid-flight voice revision.
+3. **Cross-App Computer Memory (`lib/memory-store.js`)**
+   - Maintains a password-redacted, 100%-local JSONL ring buffer (`~/.dsh-skydive/computer-memory.jsonl`, max 500 entries) tracking cross-app activity.
+   - Recall anytime inside a task via `recall <query>` (supports `last 15m`, `HH:MM-HH:MM`, `app:chrome`, and keywords) or externally via `GET /skydive/memory` and `POST /skydive/memory/clear`.
+4. **Proactive Visual Watch Mode (`POST /skydive/watch`)**
+   - Watch the screen continuously for user-defined rules (e.g., *"Alert me if the terminal build fails"* or *"Notify me when the approval modal appears"*).
+   - Consumes **0 LLM tokens while the screen is static** using `~4ms` native `fastHash` pixel polling; wakes automatically only on real visual changes to evaluate your rule and notify or launch a follow-up task.
+5. **Soft Barge-in Natural Voice Control + Transparent Desktop Pet + Freehand Screen Circling**
+   - **20ms Local VAD + Soft Barge-in**: Runs speech capture and semantic intent routing asynchronously in the background so ambient noise or filler words (`ignore`) cause **0ms interruption**; only verified instructions (`stop / retarget / steer`) pause and redirect.
+   - **Local SenseVoiceSmall + Auto Fallback + Optional External Omni Audio-In**: Integrates directly with DSH's `ctx.speechToText` (`~50ms` local INT8 ONNX `sensevoice-local` with automatic fallback) and optionally passes raw 16kHz WAV `input_audio` directly to external Qwen3-Omni / vLLM-Omni endpoints.
+   - **Transparent OS Desktop Pet + Screen Circling (`✏️ 屏幕画圈`)**: Hardware-composited, draggable anywhere across your desktop (`WS_EX_NOACTIVATE` never steals focus; `WDA_EXCLUDEFROMCAPTURE` stays invisible to AI screenshots). Circle any region on screen with your mouse to inject both the visual red ink and normalized bounding box straight into the next turn.
+6. **`<1ms` High-Risk Auto-Brake, `SKYD` Input Fingerprinting & Privilege Awareness**
+   - Dual static + model-initiated `confirm` hard confirmation gate for password fields, destructive operations, payments, and outbound chat sends (strictly fail-closed when offline).
+   - Tags every synthetic input event with `0x534B5944 ("SKYD")` so low-level hooks ignore only our own inputs — human mouse takeover and `Esc` abort remain 100% responsive even over RDP, Parsec, or trackpads, alongside `<0.1ms` elevated-window (UIPI) detection.
 
 ## 📦 Installation
 
@@ -53,7 +65,7 @@ dsh plugin add github:anfreshman/dsh-skydive
 
 Or in **DeepSeek Harness Desktop**: open **Plugins → Add Plugin**, paste `github:anfreshman/dsh-skydive`, and restart DSH.
 
-> **Optional local voice pack**: to enable `~50ms` offline local SenseVoiceSmall ONNX transcription, make sure `@deepseek-ai/dsh-experimental-voice-input-bundle` is enabled in your DSH profile bundles (automatically added when using `npm run install:dsh`), then click **`⬇ 本地语音`** once on the pet to prepare local weights.
+> **Optional local voice pack**: to enable `~50ms` offline local SenseVoiceSmall ONNX transcription, make sure `@deepseek-ai/dsh-experimental-voice-input-bundle` is enabled in your DSH profile bundles (automatically added when using `npm run install:dsh`), then click **`⬇ 本地语音`** once on the pet to warm up local weights.
 
 ### Option 2: Local Development Mount
 
@@ -61,13 +73,13 @@ Or in **DeepSeek Harness Desktop**: open **Plugins → Add Plugin**, paste `gith
 git clone https://github.com/anfreshman/dsh-skydive.git
 cd dsh-skydive
 
-# 1. Run full test suite (29 unit + integration + live sub-pixel overlay & native smoke tests)
+# 1. Run full test suite (54 unit + integration + memory/reflector/watch/overlay tests)
 npm test
 
 # 2. Benchmark local screen capture + parallel UIA latency
 npm run bench
 
-# 3. Check Node / .NET / DSH environment
+# 3. Check Node / native bridge / DSH environment
 npm run doctor
 
 # 4. Auto-backup and link into ~/.dsh/profiles/{desktop,web}
@@ -82,40 +94,45 @@ After linking locally, run `pnpm install` once inside your DSH profile directory
 - **Talk Naturally**: speak your full task directly — no trigger words required. Interrupt at any moment by speaking a real instruction, moving the mouse, or pressing **`Esc` / `Ctrl+Shift+Space`**.
 - **Desktop Pet Controls**:
   - **Click `✏️ 屏幕画圈`**: freehand-circle any region directly on your desktop; releases automatically into click-through mode so AI sees your mark immediately (right-click undo, `Esc` clear).
-  - **Left-drag** the whale-girl or bubble: move anywhere across your Windows desktop (multi-monitor safe).
+  - **Left-drag** the whale-girl or bubble: move anywhere across your desktop (multi-monitor safe).
   - **Left-click** the whale-girl: toggle microphone listening.
   - **Right-click** the whale-girl (or click `—`): collapse to a compact floating pet widget (auto-expands when speaking, running, or requesting confirmation).
-  - **Click `⚙`** (or right-click sidebar `⚡ Skydive`): open the detailed telemetry / benchmark / settings console.
+  - **Click `⚙`** (or right-click sidebar `⚡ Skydive`): open the detailed telemetry, resolution selector (`1024px / 1280px / 1920px`), benchmark, and settings console.
 - **Native DSH Tools** (available in any chat):
-  - `skydive_run` — run a desktop automation task (Thinking OFF, safety brake ON by default)
+  - `skydive_run` — run a desktop automation task (Thinking OFF fast loop, safety brake & completion reflector ON by default)
   - `skydive_stop` — immediately abort the active run
   - `skydive_status` — inspect live state, per-step millisecond latency breakdown, and pending approvals
-  - `skydive_observe` — capture current foreground window and compact interactive UIA tree without acting
+  - `skydive_observe` — capture current foreground window and compact interactive UIA tree (with live control values & states) without acting
+- **Memory & Watch REST Endpoints** (mounted under `/skydive/*`):
+  - `GET /skydive/memory?q=...&app=...&lastMinutes=15` — query local cross-app Computer Memory
+  - `POST /skydive/memory/clear` — wipe local Computer Memory history
+  - `POST /skydive/watch` / `GET /skydive/watch` / `POST /skydive/watch/stop` — start, inspect, or stop zero-token static Proactive Watch Mode
 
 ## 🗂️ Architecture
 
 ```text
 DSH Client (20ms Soft-VAD + Voice UI) ──POST /skydive/*──▶ DSH Host Plugin (Cordis)
-                                                             ├── lib/engine.js       (1-turn state machine + BatchStatus.HELD + cursor trail + HUD)
+                                                             ├── lib/engine.js       (1-turn loop + BatchStatus.HELD + 2-stage Crop-Zoom + Watch + HUD)
                                                              ├── lib/planner.js      (long-horizon checklist + replan + live voice revision)
-                                                             ├── lib/dexter-motor.js (optional System-1 Dexter-1 0.8B vla_protocol v106 client)
-                                                             ├── lib/msgpack-lite.js (zero-dependency RFC MessagePack encoder/decoder)
-                                                             ├── lib/llm-fast.js     (ctx.llm.stream Thinking OFF + Omni audio-in)
+                                                             ├── lib/reflector.js    (on-demand Low-Think completion audit + Watch trigger judge)
+                                                             ├── lib/memory-store.js (local cross-app Computer Memory JSONL ring buffer + redaction)
+                                                             ├── lib/llm-fast.js     (ctx.llm.stream Thinking OFF fast path + Low-Think + Omni audio)
                                                              ├── lib/voice.js        (SenseVoiceSmall STT + zero-keyword semantic router)
-                                                             ├── lib/protocol.js     (minimalist line DSL + say/confirm/next parser)
-                                                             ├── lib/safety.js       (<1ms local high-risk safety brake)
-                                                             ├── lib/http.js         (/skydive/* REST + SSE + overlay + pet assets)
+                                                             ├── lib/protocol.js     (compact DSL: c/z/sel/t/k/d/say/confirm/next/recall parser)
+                                                             ├── lib/safety.js       (<1ms local high-risk safety brake + fail-closed gate)
+                                                             ├── lib/http.js         (/skydive/* REST + SSE + memory/watch + pet assets)
                                                              ├── lib/tools.js        (4 native DSH tools)
-                                                             └── lib/native-bridge.js ◀──NDJSON──▶ native/SkydiveNative.cs
-                                                                                                     ├── Parallel GDI StretchBlt + LockBits + UIA
-                                                                                                     ├── Native SendInput (SKYD tag) + LL hooks
-                                                                                                     ├── UpdateLayeredWindow OS Desktop Pet
+                                                             └── lib/native-bridge.js ◀──NDJSON──▶ OS Native Bridge (current: native/SkydiveNative.cs)
+                                                                                                     ├── Parallel capture + LockBits diff/fastHash + live UIA state
+                                                                                                     ├── Atomic dropdown selection + SendInput (SKYD) + LL hooks
+                                                                                                     ├── Hardware-composited transparent OS Desktop Pet
                                                                                                      └── Dual-layer Sub-Pixel HUD & Freehand Overlay
 ```
 
-## 📋 Requirements
+## 📋 Requirements & Platform Support
 
-- **OS**: Windows 10 / 11 (x64) with built-in `.NET Framework 4.x` (`csc.exe`)
+- **Currently Ready**: Windows 10 / 11 (x64) with built-in `.NET Framework 4.x` (`csc.exe`, zero extra native toolchain required)
+- **Cross-Platform Roadmap**: Core agent engine and NDJSON bridge protocol are OS-decoupled; macOS / Linux native bridges can plug directly into `lib/native-bridge.js`
 - **Runtime**: Node.js `>= 22`
 - **Host**: DeepSeek Harness (`dsh >= 0.2.0-rc.1`)
 

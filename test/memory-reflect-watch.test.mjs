@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { ComputerMemoryStore, parseRecallQuery, sanitizeCaptureForMemory } from '../lib/memory-store.js'
 import { parseCommandLine } from '../lib/protocol.js'
 import { SkydiveEngine } from '../lib/engine.js'
+import { registerHttp } from '../lib/http.js'
 
 class MiniFakeNative extends EventEmitter {
   constructor(captures, hashes = []) {
@@ -220,4 +221,56 @@ test('Proactive Visual Watch mode consumes 0 LLM calls on static screen and wake
   assert.match(triggeredEvents[0].message, /编译报错/)
   assert.equal(engine.getWatchStatus().active, false)
   await engine.dispose()
+})
+
+test('HTTP /skydive/memory and /skydive/watch routes handle queries and lifecycle cleanly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skydive-http-mem-'))
+  try {
+    const mem = new ComputerMemoryStore({ filePath: join(dir, 'computer-memory.jsonl') })
+    await mem.record({ app: 'chrome', title: 'Invoice #9921', actionSummary: 'copy invoice', ts: Date.now() - 20_000 })
+
+    const native = new MiniFakeNative([{ foreground: { process: 'chrome', title: 'Invoice #9921' } }])
+    const { ctx } = makeFakeCtx([])
+    const engine = new SkydiveEngine(ctx, { native, memory: mem })
+    const http = registerHttp({ webServer: { register: () => () => {} } }, { engine })
+
+    async function callRoute(method, reqUrl, body) {
+      let statusCode = 0
+      let raw = ''
+      const req = {
+        method,
+        url: reqUrl,
+        async *[Symbol.asyncIterator]() {
+          if (body !== undefined) yield Buffer.from(JSON.stringify(body), 'utf8')
+        },
+      }
+      const res = {
+        writeHead(code) { statusCode = code },
+        end(chunk) { if (chunk) raw += String(chunk) },
+      }
+      await http.handle(req, res)
+      return { statusCode, json: raw ? JSON.parse(raw) : null }
+    }
+
+    const memRes = await callRoute('GET', '/skydive/memory?q=9921&app=chrome&lastMinutes=10&limit=5')
+    assert.equal(memRes.statusCode, 200)
+    assert.equal(memRes.json.ok, true)
+    assert.equal(memRes.json.items.length, 1)
+    assert.match(memRes.json.items[0].title, /9921/)
+
+    const startWatchRes = await callRoute('POST', '/skydive/watch', { rule: '页面报错时提醒我', intervalMs: 5000 })
+    assert.equal(startWatchRes.statusCode, 200)
+    assert.equal(startWatchRes.json.ok, true)
+    const getWatchRes = await callRoute('GET', '/skydive/watch')
+    assert.equal(getWatchRes.statusCode, 200)
+    assert.equal(getWatchRes.json.watch.active, true)
+    const stopWatchRes = await callRoute('POST', '/skydive/watch/stop', {})
+    assert.equal(stopWatchRes.statusCode, 200)
+    assert.equal(engine.getWatchStatus().active, false)
+
+    http.dispose()
+    await engine.dispose()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
