@@ -1687,13 +1687,14 @@ namespace SkydiveNative
         }
 
         private static void TryAddCachedElement(
-            AutomationElement.AutomationElementInformation info,
+            AutomationElement el,
             Rectangle monitorBounds,
             List<Dictionary<string, object>> output,
             List<string> dialogTexts,
             bool isOwnedPopup,
             bool collectDialogTexts)
         {
+            var info = el.Cached;
             if (info.IsOffscreen || !info.IsEnabled) return;
             var rect = info.BoundingRectangle;
             if (rect.IsEmpty || double.IsInfinity(rect.Width) || double.IsNaN(rect.Width)) return;
@@ -1728,12 +1729,64 @@ namespace SkydiveNative
                 }
             }
 
+            // 零额外 COM 开销读取已缓存的控件实时状态（严禁读取密码框 Value！）
+            string val = null;
+            string checkedState = null;
+            bool selected = false;
+            bool expanded = false;
+            try
+            {
+                if (!info.IsPassword && isEdit)
+                {
+                    object rawVal = el.GetCachedPropertyValue(ValuePattern.ValueProperty, true);
+                    string sv = rawVal as string;
+                    if (!string.IsNullOrEmpty(sv))
+                    {
+                        string trimmedVal = sv.Replace("\r", " ").Replace("\n", " ").Trim();
+                        if (!string.IsNullOrEmpty(trimmedVal)) val = Truncate(trimmedVal, 48);
+                    }
+                }
+                if (info.ControlType == ControlType.CheckBox || info.ControlType == ControlType.Button)
+                {
+                    object rawTog = el.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true);
+                    if (rawTog is ToggleState)
+                    {
+                        ToggleState ts = (ToggleState)rawTog;
+                        checkedState = ts == ToggleState.On ? "ON" : (ts == ToggleState.Off ? "OFF" : "MIXED");
+                    }
+                }
+                if (info.ControlType == ControlType.RadioButton || info.ControlType == ControlType.TabItem)
+                {
+                    object rawSel = el.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
+                    if (rawSel is bool)
+                    {
+                        bool isSel = (bool)rawSel;
+                        if (info.ControlType == ControlType.RadioButton) checkedState = isSel ? "ON" : "OFF";
+                        else if (isSel) selected = true;
+                    }
+                }
+                if (info.ControlType == ControlType.ComboBox)
+                {
+                    object rawExp = el.GetCachedPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty, true);
+                    if (rawExp is ExpandCollapseState)
+                    {
+                        ExpandCollapseState ecs = (ExpandCollapseState)rawExp;
+                        if (ecs == ExpandCollapseState.Expanded || ecs == ExpandCollapseState.PartiallyExpanded)
+                        {
+                            expanded = true;
+                        }
+                    }
+                }
+            }
+            catch { }
+
             bool isTitlebarChrome = (!isOwnedPopup && cy < 55 && cx > 880);
             bool looksModalAction = isOwnedPopup ||
                 (!isTitlebarChrome && info.ControlType == ControlType.Button && !string.IsNullOrEmpty(name) && ModalActionKeywords.Contains(name.Trim()));
-            int prio = isOwnedPopup ? 0 : (looksModalAction ? 1 : (isEdit ? 1 : 2));
+            bool isFormControl = isEdit || info.ControlType == ControlType.CheckBox || info.ControlType == ControlType.RadioButton;
+            int prio = isOwnedPopup ? 0 : (looksModalAction ? 1 : (isFormControl ? 1 : 2));
 
-            output.Add(new Dictionary<string, object>
+            var item = new Dictionary<string, object>
             {
                 { "r", role },
                 { "n", name },
@@ -1744,7 +1797,26 @@ namespace SkydiveNative
                 { "pw", info.IsPassword },
                 { "modal", looksModalAction },
                 { "_prio", prio }
-            });
+            };
+            if (!string.IsNullOrEmpty(val)) item["val"] = val;
+            if (!string.IsNullOrEmpty(checkedState)) item["checked"] = checkedState;
+            if (selected) item["sel"] = true;
+            if (expanded) item["expanded"] = true;
+            output.Add(item);
+        }
+
+        private static void AddStatePropertiesToCache(CacheRequest cr)
+        {
+            cr.Add(AutomationElement.NameProperty);
+            cr.Add(AutomationElement.ControlTypeProperty);
+            cr.Add(AutomationElement.BoundingRectangleProperty);
+            cr.Add(AutomationElement.IsOffscreenProperty);
+            cr.Add(AutomationElement.IsEnabledProperty);
+            cr.Add(AutomationElement.IsPasswordProperty);
+            cr.Add(ValuePattern.ValueProperty);
+            cr.Add(TogglePattern.ToggleStateProperty);
+            cr.Add(SelectionItemPattern.IsSelectedProperty);
+            cr.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
         }
 
         private static void CollectUiaCachedBfs(
@@ -1761,12 +1833,7 @@ namespace SkydiveNative
             var cr = new CacheRequest();
             cr.TreeScope = TreeScope.Element | TreeScope.Children;
             cr.TreeFilter = Automation.ControlViewCondition;
-            cr.Add(AutomationElement.NameProperty);
-            cr.Add(AutomationElement.ControlTypeProperty);
-            cr.Add(AutomationElement.BoundingRectangleProperty);
-            cr.Add(AutomationElement.IsOffscreenProperty);
-            cr.Add(AutomationElement.IsEnabledProperty);
-            cr.Add(AutomationElement.IsPasswordProperty);
+            AddStatePropertiesToCache(cr);
 
             var queue = new Queue<AutomationElement>();
             queue.Enqueue(root);
@@ -1798,7 +1865,7 @@ namespace SkydiveNative
                     {
                         var child = children[i];
                         var info = child.Cached;
-                        TryAddCachedElement(info, monitorBounds, output, dialogTexts, isOwnedPopup, collectDialogTexts);
+                        TryAddCachedElement(child, monitorBounds, output, dialogTexts, isOwnedPopup, collectDialogTexts);
                         // 跳过已离屏、已禁用或零尺寸/屏幕外容器子树（避免 Chromium/Electron 隐藏后台标签页泄出幽灵控件）
                         var cRect = info.BoundingRectangle;
                         bool containerVisible = !info.IsOffscreen && info.IsEnabled &&
@@ -1841,12 +1908,7 @@ namespace SkydiveNative
             {
                 var cr = new CacheRequest();
                 cr.TreeScope = TreeScope.Element;
-                cr.Add(AutomationElement.NameProperty);
-                cr.Add(AutomationElement.ControlTypeProperty);
-                cr.Add(AutomationElement.BoundingRectangleProperty);
-                cr.Add(AutomationElement.IsOffscreenProperty);
-                cr.Add(AutomationElement.IsEnabledProperty);
-                cr.Add(AutomationElement.IsPasswordProperty);
+                AddStatePropertiesToCache(cr);
 
                 if (isOwnedPopup && dialogTexts.Count < 6)
                 {
@@ -1895,7 +1957,7 @@ namespace SkydiveNative
                         if (sw.ElapsedMilliseconds >= budgetMs) break;
                         try
                         {
-                            TryAddCachedElement(found[i].Cached, monitorBounds, output, dialogTexts, isOwnedPopup, false);
+                            TryAddCachedElement(found[i], monitorBounds, output, dialogTexts, isOwnedPopup, false);
                         }
                         catch { }
                     }
@@ -1979,6 +2041,164 @@ namespace SkydiveNative
                     try { child = walker.GetNextSibling(child); } catch { child = null; }
                 }
             }
+        }
+
+        private static readonly Condition OptionItemUiaCondition = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem)
+        );
+
+        private static bool TrySelectDropdownOption(int x, int y, string optionText, Rectangle monitorBounds, out string method, out string matchedName)
+        {
+            method = "typeahead_enter";
+            matchedName = "";
+            if (x >= 0 && y >= 0)
+            {
+                MoveNorm(x, y);
+                Thread.Sleep(15);
+                SendMouseClick("left", 1);
+                Thread.Sleep(130);
+            }
+
+            string target = (optionText ?? "").Trim();
+            if (string.IsNullOrEmpty(target)) return false;
+
+            var roots = new List<AutomationElement>();
+            var seenHwnds = new HashSet<long>();
+            IntPtr fgHwnd = GetForegroundWindow();
+            uint fgPid = 0;
+            if (fgHwnd != IntPtr.Zero)
+            {
+                try { GetWindowThreadProcessId(fgHwnd, out fgPid); } catch { }
+            }
+
+            // 1. 收集位于前台窗口之上的同进程弹窗及 Win32 ComboLBox（覆盖 Chrome/Edge 原生 <select> 与 Win32 ComboBox）
+            EnumWindows((h, lp) =>
+            {
+                if (roots.Count >= 4) return false;
+                if (h == fgHwnd) return false;
+                if (!IsWindowVisible(h) || IsIconic(h)) return true;
+                uint pid = 0;
+                GetWindowThreadProcessId(h, out pid);
+                var clsSb = new StringBuilder(64);
+                GetClassName(h, clsSb, clsSb.Capacity);
+                string cls = clsSb.ToString();
+                bool isComboLBox = string.Equals(cls, "ComboLBox", StringComparison.OrdinalIgnoreCase);
+                if (isComboLBox || (fgPid != 0 && pid == fgPid && cls.IndexOf("tooltip", StringComparison.OrdinalIgnoreCase) < 0))
+                {
+                    RECT r;
+                    if (GetWindowRect(h, out r) && (r.right - r.left) >= 30 && (r.bottom - r.top) >= 18)
+                    {
+                        if (seenHwnds.Add(h.ToInt64()))
+                        {
+                            try
+                            {
+                                var el = AutomationElement.FromHandle(h);
+                                if (el != null) roots.Add(el);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            // 2. 收集聚焦控件及其向上 3 层祖先（覆盖页内 React/AntD/MUI/WPF 下拉菜单）
+            try
+            {
+                var focused = AutomationElement.FocusedElement;
+                if (focused != null)
+                {
+                    var walker = TreeWalker.ControlViewWalker;
+                    AutomationElement cur = focused;
+                    for (int up = 0; up < 3 && cur != null; up++)
+                    {
+                        roots.Add(cur);
+                        var p = walker.GetParent(cur);
+                        if (p == null || p == AutomationElement.RootElement) break;
+                        cur = p;
+                        if (cur.Current.ControlType == ControlType.Window) break;
+                    }
+                }
+            }
+            catch { }
+
+            var cr = new CacheRequest();
+            cr.TreeScope = TreeScope.Element;
+            cr.Add(AutomationElement.NameProperty);
+            cr.Add(AutomationElement.ControlTypeProperty);
+            cr.Add(AutomationElement.BoundingRectangleProperty);
+            cr.Add(AutomationElement.IsOffscreenProperty);
+            cr.Add(AutomationElement.IsEnabledProperty);
+
+            int bestScore = 0;
+            int bestCx = -1, bestCy = -1;
+            string bestName = "";
+            var sw = Stopwatch.StartNew();
+
+            for (int rIdx = 0; rIdx < roots.Count && sw.ElapsedMilliseconds < 180; rIdx++)
+            {
+                AutomationElementCollection items = null;
+                try
+                {
+                    using (cr.Activate())
+                    {
+                        items = roots[rIdx].FindAll(TreeScope.Descendants, OptionItemUiaCondition);
+                    }
+                }
+                catch { items = null; }
+                if (items == null || items.Count == 0) continue;
+
+                int limit = Math.Min(items.Count, 80);
+                for (int i = 0; i < limit; i++)
+                {
+                    try
+                    {
+                        var info = items[i].Cached;
+                        if (info.IsOffscreen || !info.IsEnabled) continue;
+                        string n = (info.Name ?? "").Trim();
+                        if (string.IsNullOrEmpty(n)) continue;
+                        int score = 0;
+                        if (string.Equals(n, target, StringComparison.OrdinalIgnoreCase)) score = 3;
+                        else if (n.StartsWith(target, StringComparison.OrdinalIgnoreCase)) score = 2;
+                        else if (n.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0) score = 1;
+                        if (score <= bestScore) continue;
+
+                        var rect = info.BoundingRectangle;
+                        if (rect.IsEmpty || double.IsInfinity(rect.Width) || double.IsNaN(rect.Width)) continue;
+                        if (rect.Width < 8 || rect.Height < 6) continue;
+                        if (rect.Right < monitorBounds.Left || rect.Left > monitorBounds.Right ||
+                            rect.Bottom < monitorBounds.Top || rect.Top > monitorBounds.Bottom) continue;
+
+                        bestScore = score;
+                        bestName = n;
+                        bestCx = ClampNorm(((rect.Left + rect.Width / 2.0) - monitorBounds.Left) * 1000.0 / Math.Max(1, monitorBounds.Width));
+                        bestCy = ClampNorm(((rect.Top + rect.Height / 2.0) - monitorBounds.Top) * 1000.0 / Math.Max(1, monitorBounds.Height));
+                        if (bestScore == 3) break;
+                    }
+                    catch { }
+                }
+                if (bestScore == 3) break;
+            }
+
+            if (bestScore > 0 && bestCx >= 0 && bestCy >= 0)
+            {
+                MoveNorm(bestCx, bestCy);
+                Thread.Sleep(15);
+                SendMouseClick("left", 1);
+                method = "uia_popup_click";
+                matchedName = bestName;
+                return true;
+            }
+
+            // 兜底：无 UIA 弹出项（如自绘 Canvas 下拉）时用键盘首词定位 + Enter 确认
+            string prefix = target.Length > 12 ? target.Substring(0, 12) : target;
+            SendUnicodeText(prefix);
+            Thread.Sleep(55);
+            SendKeyCombo("enter");
+            method = "typeahead_enter";
+            matchedName = prefix;
+            return true;
         }
 
         private static Dictionary<string, object> HandleAction(Dictionary<string, object> req)
@@ -2073,6 +2293,16 @@ namespace SkydiveNative
                         string btn = action == "right_click" ? "right" : GetString(req, "button", "left");
                         int count = action == "double_click" ? 2 : Math.Max(1, Math.Min(3, GetInt(req, "count", 1)));
                         SendMouseClick(btn, count);
+                        break;
+                    }
+
+                    case "select_option":
+                    {
+                        int x = GetInt(req, "x", -1);
+                        int y = GetInt(req, "y", -1);
+                        string opt = GetString(req, "option", "");
+                        string selMethod, selMatched;
+                        TrySelectDropdownOption(x, y, opt, _lastMonitorBounds, out selMethod, out selMatched);
                         break;
                     }
 

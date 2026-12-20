@@ -330,3 +330,50 @@ test('unescapeTypeNewlines preserves Windows paths containing \\n segments while
   assert.equal(acts.length, 1)
   assert.equal(acts[0].t, 'D:\\work\\notes.txt')
 })
+
+test('Live UIA control states (val/ON/OFF/OPEN), password redaction, UI state diffs, and sel #id dropdown DSL', () => {
+  const selById = parseCommandLine('sel #5 Platform-SRE')
+  assert.deepEqual(selById, { a: 'select_option', elId: 5, m: 'Platform-SRE' })
+  assert.equal(formatActionShort(selById), 'select(#5,"Platform-SRE")')
+
+  const selByCoord = parseCommandLine('sel 446 458 High')
+  assert.deepEqual(selByCoord, { a: 'select_option', x: 446, y: 458, m: 'High' })
+  assert.equal(formatActionShort(selByCoord), 'select(446,458,"High")')
+
+  const cap1 = {
+    foreground: { process: 'chrome', title: 'Form', focusRole: 'ComboBox', focusName: 'On-Call Team' },
+    cursor: { x: 446, y: 458 },
+    elements: [
+      { id: 1, r: 'ComboBox', n: 'On-Call Team', x: 446, y: 458, val: 'Core-Infra', expanded: true },
+      { id: 2, r: 'CheckBox', n: 'Notify PagerDuty', x: 195, y: 498, checked: 'OFF' },
+      { id: 3, r: 'Edit', n: 'Secret', x: 446, y: 560, val: 'SHOULD_NEVER_APPEAR', pw: true },
+      { id: 4, r: 'TabItem', n: '2. Escalate', x: 300, y: 120, sel: true },
+    ],
+  }
+  const u1 = formatUiaContext(cap1)
+  assert.match(u1.text, /\[1\] ComboBox "On-Call Team" @446,458 val="Core-Infra" \[OPEN\]/)
+  assert.match(u1.text, /\[2\] CheckBox "Notify PagerDuty" @195,498 \[OFF\]/)
+  assert.match(u1.text, /\[3\] Edit "Secret" @446,560 \[PASSWORD\]/)
+  assert.doesNotMatch(u1.text, /SHOULD_NEVER_APPEAR/)
+  assert.match(u1.text, /\[4\] TabItem "2\. Escalate" @300,120 \[SELECTED\]/)
+
+  const cap2 = {
+    foreground: { process: 'chrome', title: 'Form', focusRole: 'CheckBox', focusName: 'Notify PagerDuty' },
+    cursor: { x: 195, y: 498 },
+    elements: [
+      { id: 1, r: 'ComboBox', n: 'On-Call Team', x: 446, y: 458, val: 'Platform-SRE' },
+      { id: 2, r: 'CheckBox', n: 'Notify PagerDuty', x: 195, y: 498, checked: 'ON' },
+      { id: 3, r: 'Edit', n: 'Secret', x: 446, y: 560, val: 'NEW_SECRET', pw: true },
+    ],
+  }
+  const u2 = formatUiaContext(cap2, u1.sigSet)
+  assert.match(u2.text, /\[1\] ComboBox "On-Call Team" @446,458 val="Platform-SRE" \[NEW\]/)
+  assert.match(u2.text, /\[2\] CheckBox "Notify PagerDuty" @195,498 \[ON\] \[NEW\]/)
+
+  const env1 = extractEnvSnapshot(cap1)
+  const env2 = extractEnvSnapshot(cap2)
+  assert.equal(Object.keys(env1.controlStates).some((k) => k.includes('Secret')), false)
+  const diff = formatEnvDiff(env1, env2)
+  assert.equal(diff.changed, true)
+  assert.match(diff.line, /ui=\[.*ComboBox "On-Call Team": "Core-Infra" OPEN->"Platform-SRE".*CheckBox "Notify PagerDuty": OFF->ON/)
+})

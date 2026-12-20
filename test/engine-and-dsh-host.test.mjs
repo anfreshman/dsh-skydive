@@ -734,6 +734,62 @@ test('zoom_click and user-approved clicks omit stale captureTs guard while UIA(0
   await engine.dispose()
 })
 
+test('Engine resolves sel #id dropdown action to UIA coordinates and falls back when type_delta fails', async () => {
+  const fakeNative = new FakeNative([
+    {
+      hammingDiff: 64,
+      changedPixels: 20000,
+      hash: 'h1',
+      foreground: { process: 'chrome', title: 'Form' },
+      elements: [{ id: 5, r: 'ComboBox', n: 'On-Call Team', x: 446, y: 458, val: 'Core-Infra' }],
+    },
+    {
+      hammingDiff: 10,
+      changedPixels: 1500,
+      hash: 'h2',
+      foreground: { process: 'chrome', title: 'Form' },
+      elements: [{ id: 5, r: 'ComboBox', n: 'On-Call Team', x: 446, y: 458, val: 'Platform-SRE' }],
+    },
+    {
+      hammingDiff: 10,
+      changedPixels: 1500,
+      hash: 'h3',
+      foreground: { process: 'chrome', title: 'Form' },
+      elements: [],
+    },
+  ])
+  const origAct = fakeNative.act.bind(fakeNative)
+  fakeNative.act = async (payload) => {
+    if (payload.action === 'type_delta') {
+      fakeNative.actions.push(payload)
+      return { ok: false, error: 'stale_frame_gen' }
+    }
+    return origAct(payload)
+  }
+
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'sel #5 Platform-SRE\n' }],
+      [{ type: 'text-delta', text: 't 备' }, { type: 'text-delta', text: '注内容\n' }],
+      [{ type: 'text-delta', text: 'done 表单完成\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('选择下拉框并输入备注', { maxSteps: 4 })
+  assert.equal(snap.status, 'completed')
+  const selAct = fakeNative.actions.find((a) => a.action === 'select_option')
+  assert.ok(selAct)
+  assert.equal(selAct.x, 446)
+  assert.equal(selAct.y, 458)
+  assert.equal(selAct.option, 'Platform-SRE')
+  // type_delta returned ok:false -> engine must fall back to full atomic type action!
+  const fullType = fakeNative.actions.find((a) => a.action === 'type')
+  assert.ok(fullType, 'expected fallback to full type action when type_delta fails')
+  assert.equal(fullType.text, '备注内容')
+  await engine.dispose()
+})
+
 test('Live Windows native daemon smoke test (compile + ping + capture)', async () => {
   const b = ensureNativeBinary()
   assert.match(b.exePath, /SkydiveNative(-[a-f0-9]+)?\.exe$/)
