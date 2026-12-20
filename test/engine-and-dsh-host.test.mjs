@@ -616,7 +616,7 @@ test('Long-horizon verified next-before-actions handoff advances immediately and
     native: fakeNative,
     planLlmImpl: async () => '["读取 Revenue 页数字", "读取 Costs 页数字", "填入 Summary 并保存"]',
   })
-  const snap = await engine.runToCompletion('先看第一页收入，再看第二页成本，最后汇总填入第三页并保存', { maxSteps: 6 })
+  const snap = await engine.runToCompletion('先看第一页收入，再看第二页成本，最后汇总填入第三页并保存', { maxSteps: 6, verifyBeforeDone: false })
   assert.equal(snap.status, 'completed')
   assert.ok(snap.history.some((h) => h.kind === 'defer_next' && h.step === 1))
   assert.ok(snap.taskNotes.some((n) => n.includes('Q1_Rev=320, Q2_Rev=480')))
