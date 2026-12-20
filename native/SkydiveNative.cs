@@ -12,6 +12,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace SkydiveNative
 {
@@ -171,6 +172,10 @@ namespace SkydiveNative
         [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern IntPtr GetLastActivePopup(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        private const uint GW_OWNER = 4;
+        private const uint GW_ENABLEDPOPUP = 6;
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -261,6 +266,7 @@ namespace SkydiveNative
         [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int rop);
         [DllImport("gdi32.dll")] private static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, int rop);
         [DllImport("gdi32.dll")] private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+        [DllImport("gdi32.dll")] private static extern bool SetBrushOrgEx(IntPtr hdc, int nXOrg, int nYOrg, IntPtr lppt);
         [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr hObject);
         [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr hDC);
         [DllImport("user32.dll", SetLastError = true)] private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
@@ -819,7 +825,8 @@ namespace SkydiveNative
                 }
                 else
                 {
-                    SetStretchBltMode(memDc, COLORONCOLOR);
+                    SetStretchBltMode(memDc, HALFTONE);
+                    SetBrushOrgEx(memDc, 0, 0, IntPtr.Zero);
                     StretchBlt(memDc, 0, 0, dstW, dstH, desktopDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
                 }
                 scaledBmp = Image.FromHbitmap(hBitmap);
@@ -902,6 +909,118 @@ namespace SkydiveNative
                 c++;
             }
             return c;
+        }
+
+        private static void DrawCoordinateGrid(Bitmap bmp)
+        {
+            int w = bmp.Width;
+            int h = bmp.Height;
+            if (w < 320 || h < 200) return;
+            using (var g = Graphics.FromImage(bmp))
+            using (var gridPen = new Pen(Color.FromArgb(46, 56, 189, 248), 1f))
+            using (var tickBg = new SolidBrush(Color.FromArgb(170, 15, 23, 42)))
+            using (var tickFg = new SolidBrush(Color.FromArgb(235, 125, 211, 252)))
+            using (var font = new Font("Consolas", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                g.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
+                for (int n = 100; n <= 900; n += 100)
+                {
+                    int px = (int)Math.Round((n / 1000.0) * Math.Max(1, w - 1));
+                    int py = (int)Math.Round((n / 1000.0) * Math.Max(1, h - 1));
+                    g.DrawLine(gridPen, px, 0, px, h - 1);
+                    g.DrawLine(gridPen, 0, py, w - 1, py);
+
+                    string lbl = n.ToString();
+                    g.FillRectangle(tickBg, Math.Max(0, px - 10), 1, 21, 11);
+                    g.DrawString(lbl, font, tickFg, Math.Max(0, px - 9), 2);
+
+                    g.FillRectangle(tickBg, 1, Math.Max(0, py - 5), 21, 11);
+                    g.DrawString(lbl, font, tickFg, 2, Math.Max(0, py - 4));
+                }
+            }
+        }
+
+        private static void DrawSomBadges(Bitmap bmp, List<Dictionary<string, object>> elements)
+        {
+            if (elements == null || elements.Count == 0) return;
+            int w = bmp.Width;
+            int h = bmp.Height;
+            var placed = new List<Rectangle>(48);
+            using (var g = Graphics.FromImage(bmp))
+            using (var boxPen = new Pen(Color.FromArgb(92, 250, 204, 21), 1f))
+            using (var modalBoxPen = new Pen(Color.FromArgb(225, 249, 115, 22), 2f))
+            using (var badgeBg = new SolidBrush(Color.FromArgb(225, 15, 23, 42)))
+            using (var modalBadgeBg = new SolidBrush(Color.FromArgb(235, 234, 88, 12)))
+            using (var badgeBorder = new Pen(Color.FromArgb(230, 250, 204, 21), 1f))
+            using (var badgeFg = new SolidBrush(Color.FromArgb(255, 254, 240, 138)))
+            using (var modalBadgeFg = new SolidBrush(Color.White))
+            using (var font = new Font("Consolas", 9.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                g.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
+                int drawn = 0;
+                foreach (var el in elements)
+                {
+                    if (drawn >= 36) break;
+                    int id = GetInt(el, "id", 0);
+                    if (id <= 0) continue;
+                    int nx = GetInt(el, "x", -1);
+                    int ny = GetInt(el, "y", -1);
+                    int nw = GetInt(el, "w", 0);
+                    int nh = GetInt(el, "h", 0);
+                    if (nx < 0 || ny < 0) continue;
+                    bool isModal = GetBool(el, "modal", false);
+
+                    int cx = (int)Math.Round((nx / 1000.0) * Math.Max(1, w - 1));
+                    int cy = (int)Math.Round((ny / 1000.0) * Math.Max(1, h - 1));
+                    int bw = Math.Max(10, (int)Math.Round((nw / 1000.0) * w));
+                    int bh = Math.Max(10, (int)Math.Round((nh / 1000.0) * h));
+                    int rx = Math.Max(0, Math.Min(w - 2, cx - bw / 2));
+                    int ry = Math.Max(0, Math.Min(h - 2, cy - bh / 2));
+                    int rw = Math.Min(w - 1 - rx, bw);
+                    int rh = Math.Min(h - 1 - ry, bh);
+
+                    // 跳过几乎占满全屏的容器框，只标注具体交互控件
+                    if (rw > w * 0.72 && rh > h * 0.72) continue;
+
+                    string tag = id.ToString();
+                    int tw = tag.Length >= 2 ? 17 : 12;
+                    int th = 12;
+                    int bx = Math.Max(22, Math.Min(w - tw - 1, rx));
+                    int by = Math.Max(13, Math.Min(h - th - 1, ry - th + 2));
+                    if (by < 13) by = Math.Max(13, Math.Min(h - th - 1, ry));
+                    var badgeRect = new Rectangle(bx, by, tw, th);
+
+                    bool overlaps = false;
+                    for (int i = 0; i < placed.Count; i++)
+                    {
+                        if (placed[i].IntersectsWith(badgeRect))
+                        {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if (overlaps)
+                    {
+                        // 尝试右上角放置避免碰撞
+                        int altX = Math.Max(22, Math.Min(w - tw - 1, rx + rw - tw));
+                        var altRect = new Rectangle(altX, by, tw, th);
+                        bool altOverlaps = false;
+                        for (int i = 0; i < placed.Count; i++)
+                        {
+                            if (placed[i].IntersectsWith(altRect)) { altOverlaps = true; break; }
+                        }
+                        if (altOverlaps) continue;
+                        badgeRect = altRect;
+                    }
+
+                    placed.Add(badgeRect);
+                    g.DrawRectangle(isModal ? modalBoxPen : boxPen, rx, ry, Math.Max(2, rw), Math.Max(2, rh));
+                    g.FillRectangle(isModal ? modalBadgeBg : badgeBg, badgeRect);
+                    g.DrawRectangle(badgeBorder, badgeRect);
+                    g.DrawString(tag, font, isModal ? modalBadgeFg : badgeFg, badgeRect.X + 2, badgeRect.Y + 1);
+                    drawn++;
+                }
+            }
         }
 
         private static void DrawCursorCrosshair(Bitmap bmp, int normX, int normY)
@@ -1064,6 +1183,129 @@ namespace SkydiveNative
             };
         }
 
+        private static readonly Condition InteractiveUiaCondition = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton)
+        );
+
+        private static readonly Condition DialogContainerCondition = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)
+        );
+
+        private static readonly HashSet<string> ModalActionKeywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "确定", "确认", "取消", "关闭", "同意", "允许", "拒绝", "继续", "重试", "登录", "重新登录", "立即登录", "知道了", "好的", "忽略", "跳过",
+            "ok", "confirm", "cancel", "close", "allow", "deny", "continue", "retry", "login", "sign in", "got it", "yes", "no", "accept"
+        };
+
+        private static List<IntPtr> ResolveUiaTargetWindows(IntPtr fgHwnd)
+        {
+            var result = new List<IntPtr>(4);
+            if (fgHwnd == IntPtr.Zero) return result;
+            var seen = new HashSet<long>();
+
+            Action<IntPtr> addIfValid = (h) =>
+            {
+                if (h == IntPtr.Zero || !seen.Add(h.ToInt64())) return;
+                if (!IsWindowVisible(h) || IsIconic(h)) return;
+                RECT r;
+                if (!GetWindowRect(h, out r) || (r.right - r.left) < 40 || (r.bottom - r.top) < 30) return;
+                result.Add(h);
+            };
+
+            // 1. 优先扫描前台窗口的托管弹出对话框（如 Win32/Qt/Electron 模态弹窗）
+            try { addIfValid(GetWindow(fgHwnd, GW_ENABLEDPOPUP)); } catch { }
+            try { addIfValid(GetLastActivePopup(fgHwnd)); } catch { }
+
+            // 2. 扫描同进程中位于 Z 序更上方、由 fgHwnd 拥有或属于同进程的可见弹出窗口（最多 2 个）
+            uint fgPid = 0;
+            try { GetWindowThreadProcessId(fgHwnd, out fgPid); } catch { }
+            if (fgPid != 0)
+            {
+                int foundAbove = 0;
+                EnumWindows((h, lp) =>
+                {
+                    if (h == fgHwnd) return false; // 已到 fgHwnd，停止（只看 Z 序在它上面的弹窗）
+                    if (foundAbove >= 2) return false;
+                    if (!IsWindowVisible(h) || IsIconic(h)) return true;
+                    uint pid = 0;
+                    GetWindowThreadProcessId(h, out pid);
+                    if (pid == fgPid || GetWindow(h, GW_OWNER) == fgHwnd)
+                    {
+                        var clsSb = new StringBuilder(64);
+                        GetClassName(h, clsSb, clsSb.Capacity);
+                        string cls = clsSb.ToString();
+                        // 跳过工具提示与阴影层
+                        if (cls.IndexOf("tooltip", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                        RECT r;
+                        if (GetWindowRect(h, out r) && (r.right - r.left) >= 80 && (r.bottom - r.top) >= 50)
+                        {
+                            addIfValid(h);
+                            foundAbove++;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            // 3. 最后加入前台主窗口本身
+            addIfValid(fgHwnd);
+            return result;
+        }
+
+        private static Dictionary<string, object> GetVirtualDesktopInfo()
+        {
+            int count = 1;
+            int index = 1;
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops", false))
+                {
+                    if (key != null)
+                    {
+                        var ids = key.GetValue("VirtualDesktopIDs") as byte[];
+                        var cur = key.GetValue("CurrentVirtualDesktop") as byte[];
+                        if (ids != null && ids.Length >= 16)
+                        {
+                            count = ids.Length / 16;
+                            if (cur != null && cur.Length == 16)
+                            {
+                                for (int i = 0; i + 16 <= ids.Length; i += 16)
+                                {
+                                    bool eq = true;
+                                    for (int j = 0; j < 16; j++)
+                                    {
+                                        if (ids[i + j] != cur[j]) { eq = false; break; }
+                                    }
+                                    if (eq)
+                                    {
+                                        index = (i / 16) + 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return new Dictionary<string, object>
+            {
+                { "index", index },
+                { "count", count }
+            };
+        }
+
         private static Dictionary<string, object> HandleCapture(Dictionary<string, object> req)
         {
             var swTotal = Stopwatch.StartNew();
@@ -1071,8 +1313,10 @@ namespace SkydiveNative
             long quality = Math.Max(30, Math.Min(95, GetInt(req, "quality", 65)));
             bool includeUia = GetBool(req, "includeUia", true);
             bool includeZoom = GetBool(req, "includeZoom", false);
-            int uiaMaxNodes = Math.Max(5, Math.Min(80, GetInt(req, "uiaMaxNodes", 36)));
-            int uiaBudgetMs = Math.Max(10, Math.Min(200, GetInt(req, "uiaBudgetMs", 35)));
+            bool includeGrid = GetBool(req, "includeGrid", true);
+            bool includeSom = GetBool(req, "includeSom", true);
+            int uiaMaxNodes = Math.Max(5, Math.Min(80, GetInt(req, "uiaMaxNodes", 48)));
+            int uiaBudgetMs = Math.Max(15, Math.Min(250, GetInt(req, "uiaBudgetMs", 55)));
 
             IntPtr fgHwnd;
             string fgTitle, fgProc;
@@ -1083,7 +1327,9 @@ namespace SkydiveNative
             string focusName = "";
             string focusRole = "";
             string focusText = "";
+            var uiaLock = new object();
             var elements = new List<Dictionary<string, object>>();
+            var dialogTexts = new List<string>();
             double uiaMs = 0;
 
             Thread uiaThread = null;
@@ -1094,24 +1340,25 @@ namespace SkydiveNative
                 uiaThread = new Thread(() =>
                 {
                     var swUia = Stopwatch.StartNew();
+                    AutomationElement focusedEl = null;
                     try
                     {
-                        var focused = AutomationElement.FocusedElement;
-                        if (focused != null)
+                        focusedEl = AutomationElement.FocusedElement;
+                        if (focusedEl != null)
                         {
-                            try { focusIsPassword = focused.Current.IsPassword; } catch { }
-                            try { focusName = Truncate(focused.Current.Name, 60); } catch { }
-                            try { focusRole = ShortRole(focused.Current.ControlType); } catch { }
+                            try { focusIsPassword = focusedEl.Current.IsPassword; } catch { }
+                            try { focusName = Truncate(focusedEl.Current.Name, 60); } catch { }
+                            try { focusRole = ShortRole(focusedEl.Current.ControlType); } catch { }
                             if (!focusIsPassword)
                             {
                                 try
                                 {
                                     object pat;
-                                    if (focused.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat is ValuePattern)
+                                    if (focusedEl.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat is ValuePattern)
                                     {
                                         focusText = Truncate(((ValuePattern)pat).Current.Value, 120);
                                     }
-                                    else if (focused.TryGetCurrentPattern(TextPattern.Pattern, out pat) && pat is TextPattern)
+                                    else if (focusedEl.TryGetCurrentPattern(TextPattern.Pattern, out pat) && pat is TextPattern)
                                     {
                                         focusText = Truncate(((TextPattern)pat).DocumentRange.GetText(120), 120);
                                     }
@@ -1124,15 +1371,95 @@ namespace SkydiveNative
 
                     if (targetHwnd != IntPtr.Zero)
                     {
-                        try
+                        var localEls = new List<Dictionary<string, object>>();
+                        var localDialogs = new List<string>();
+                        var hwnds = ResolveUiaTargetWindows(targetHwnd);
+
+                        // 1. 优先扫描独立弹出窗口（如 Win32/Qt/Electron 模态对话框）
+                        for (int i = 0; i < hwnds.Count; i++)
                         {
-                            var rootEl = AutomationElement.FromHandle(targetHwnd);
-                            if (rootEl != null)
+                            if (swUia.ElapsedMilliseconds >= uiaBudgetMs) break;
+                            if (hwnds[i] == targetHwnd) continue;
+                            try
                             {
-                                CollectUiaElements(rootEl, targetBounds, elements, uiaMaxNodes, swUia, uiaBudgetMs);
+                                var rootEl = AutomationElement.FromHandle(hwnds[i]);
+                                if (rootEl != null)
+                                {
+                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, true, true);
+                                }
                             }
+                            catch { }
                         }
-                        catch { }
+
+                        // 2. 聚焦子树种子扫描（直击深层 Electron/DOM 模态弹窗内的「确定/取消/关闭」，不惧 15 层包装树）
+                        if (focusedEl != null && swUia.ElapsedMilliseconds < uiaBudgetMs)
+                        {
+                            try
+                            {
+                                AutomationElement seed = focusedEl;
+                                var walker = TreeWalker.ControlViewWalker;
+                                for (int up = 0; up < 4; up++)
+                                {
+                                    var parent = walker.GetParent(seed);
+                                    if (parent == null || parent == AutomationElement.RootElement) break;
+                                    seed = parent;
+                                    var ct = seed.Current.ControlType;
+                                    if (ct == ControlType.Window) break;
+                                }
+                                if (seed != null && seed != AutomationElement.RootElement)
+                                {
+                                    CollectUiaCachedBfs(seed, targetBounds, localEls, localDialogs, Math.Min(16, uiaMaxNodes), swUia, Math.Min(uiaBudgetMs, (int)swUia.ElapsedMilliseconds + 22), false, true);
+                                }
+                            }
+                            catch { }
+                        }
+
+                        // 3. 扫描前台主窗口：小窗口（如 QQ 登录框/独立弹窗）用 FindAll 一网打尽；全屏重型窗口（Chrome/Electron 主窗）用预算可控的 Cached-Children BFS
+                        if (swUia.ElapsedMilliseconds < uiaBudgetMs)
+                        {
+                            bool isSmallWindow = false;
+                            RECT fgRect;
+                            if (GetWindowRect(targetHwnd, out fgRect))
+                            {
+                                double winArea = Math.Max(0, (double)(fgRect.right - fgRect.left) * Math.Max(0, fgRect.bottom - fgRect.top));
+                                double monArea = Math.Max(1.0, (double)targetBounds.Width * targetBounds.Height);
+                                isSmallWindow = (winArea > 0 && winArea <= monArea * 0.45);
+                            }
+                            try
+                            {
+                                var rootEl = AutomationElement.FromHandle(targetHwnd);
+                                if (rootEl != null)
+                                {
+                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, false, isSmallWindow);
+                                }
+                            }
+                            catch { }
+                        }
+
+                        // 按模态优先级 + 从上到下/从左到右排序并赋予稳定 #id
+                        localEls.Sort((a, b) =>
+                        {
+                            int pa = GetInt(a, "_prio", 2);
+                            int pb = GetInt(b, "_prio", 2);
+                            if (pa != pb) return pa.CompareTo(pb);
+                            int ya = GetInt(a, "y", 0);
+                            int yb = GetInt(b, "y", 0);
+                            if (Math.Abs(ya - yb) > 18) return ya.CompareTo(yb);
+                            return GetInt(a, "x", 0).CompareTo(GetInt(b, "x", 0));
+                        });
+                        if (localEls.Count > uiaMaxNodes) localEls.RemoveRange(uiaMaxNodes, localEls.Count - uiaMaxNodes);
+                        for (int i = 0; i < localEls.Count; i++)
+                        {
+                            localEls[i].Remove("_prio");
+                            localEls[i]["id"] = i + 1;
+                        }
+                        lock (uiaLock)
+                        {
+                            elements.Clear();
+                            elements.AddRange(localEls);
+                            dialogTexts.Clear();
+                            dialogTexts.AddRange(localDialogs);
+                        }
                     }
                     swUia.Stop();
                     uiaMs = Math.Round(swUia.Elapsed.TotalMilliseconds, 1);
@@ -1153,6 +1480,8 @@ namespace SkydiveNative
             ulong dhash;
             int changedPixels = 0;
             int[] diffBox = null;
+            List<Dictionary<string, object>> elementsSnap;
+            List<string> dialogSnap;
             Bitmap resized;
             Bitmap zoomPatch;
             CaptureFrameAndOptionalZoom(bounds, maxWidth, includeZoom, cursorNormX, cursorNormY, out resized, out zoomPatch);
@@ -1163,6 +1492,23 @@ namespace SkydiveNative
                 outH = resized.Height;
                 dhash = ComputeDHash(resized);
                 ComputePixelDiff(resized, out changedPixels, out diffBox);
+
+                // 等待并行 UIA 线程就绪（硬上限 uiaBudgetMs + 20ms，绝不卡死），随后在截屏上绘制标尺网格 + SoM 编号
+                if (uiaThread != null) uiaThread.Join(Math.Max(25, uiaBudgetMs + 20));
+                lock (uiaLock)
+                {
+                    elementsSnap = new List<Dictionary<string, object>>(elements);
+                    dialogSnap = new List<string>(dialogTexts);
+                }
+
+                if (includeGrid)
+                {
+                    DrawCoordinateGrid(resized);
+                }
+                if (includeSom && elementsSnap.Count > 0)
+                {
+                    DrawSomBadges(resized, elementsSnap);
+                }
                 DrawCursorCrosshair(resized, cursorNormX, cursorNormY);
                 if (includeZoom && zoomPatch != null)
                 {
@@ -1172,14 +1518,13 @@ namespace SkydiveNative
             }
             swCap.Stop();
 
-            if (uiaThread != null) uiaThread.Join(Math.Max(15, uiaBudgetMs + 15));
-
             int hamming = _hasLastDHash ? HammingDistance(_lastDHash, dhash) : 64;
             _lastDHash = dhash;
             _hasLastDHash = true;
 
             List<string> openApps, trayApps;
             ListAppContext(out openApps, out trayApps);
+            var virtualDesktop = GetVirtualDesktopInfo();
 
             swTotal.Stop();
 
@@ -1189,11 +1534,14 @@ namespace SkydiveNative
                 { "frameGen", _currentFrameGen },
                 { "captureTs", captureTs },
                 { "monitors", Screen.AllScreens.Length },
+                { "virtualDesktop", virtualDesktop },
                 { "hash", dhash.ToString("x16") },
                 { "hammingDiff", hamming },
                 { "changedPixels", changedPixels },
                 { "diffBox", diffBox },
                 { "hasZoom", includeZoom },
+                { "hasGrid", includeGrid },
+                { "hasSom", includeSom && elementsSnap.Count > 0 },
                 { "width", outW },
                 { "height", outH },
                 { "bytes", jpegBytes.Length },
@@ -1218,9 +1566,10 @@ namespace SkydiveNative
                         { "isElevated", IsWindowElevatedAboveUs(fgHwnd) }
                     }
                 },
+                { "dialogTexts", dialogSnap },
                 { "openApps", openApps },
                 { "trayApps", trayApps },
-                { "elements", elements },
+                { "elements", elementsSnap },
                 { "timingMs", new Dictionary<string, object>
                     {
                         { "captureEncode", Math.Round(swCap.Elapsed.TotalMilliseconds, 1) },
@@ -1231,13 +1580,236 @@ namespace SkydiveNative
             };
         }
 
+        private static void TryAddCachedElement(
+            AutomationElement.AutomationElementInformation info,
+            Rectangle monitorBounds,
+            List<Dictionary<string, object>> output,
+            List<string> dialogTexts,
+            bool isOwnedPopup,
+            bool collectDialogTexts)
+        {
+            if (info.IsOffscreen || !info.IsEnabled) return;
+            var rect = info.BoundingRectangle;
+            if (rect.IsEmpty || double.IsInfinity(rect.Width) || double.IsNaN(rect.Width)) return;
+            if (rect.Width < 8 || rect.Height < 8) return;
+            if (rect.Right < monitorBounds.Left || rect.Left > monitorBounds.Right ||
+                rect.Bottom < monitorBounds.Top || rect.Top > monitorBounds.Bottom) return;
+
+            string name = Truncate(info.Name, 50);
+            if (collectDialogTexts && info.ControlType == ControlType.Text && !string.IsNullOrEmpty(name) && dialogTexts.Count < 6)
+            {
+                if (!dialogTexts.Contains(name)) dialogTexts.Add(name);
+                return;
+            }
+
+            if (!InteractiveTypes.Contains(info.ControlType) || info.ControlType == ControlType.Document) return;
+            bool isEdit = (info.ControlType == ControlType.Edit || info.ControlType == ControlType.ComboBox);
+            if (string.IsNullOrEmpty(name) && !isEdit && !info.IsPassword) return;
+
+            int cx = ClampNorm(((rect.Left + rect.Width / 2.0) - monitorBounds.Left) * 1000.0 / Math.Max(1, monitorBounds.Width));
+            int cy = ClampNorm(((rect.Top + rect.Height / 2.0) - monitorBounds.Top) * 1000.0 / Math.Max(1, monitorBounds.Height));
+            int nw = ClampNorm(rect.Width * 1000.0 / Math.Max(1, monitorBounds.Width));
+            int nh = ClampNorm(rect.Height * 1000.0 / Math.Max(1, monitorBounds.Height));
+            string role = ShortRole(info.ControlType);
+
+            for (int k = 0; k < output.Count; k++)
+            {
+                if (Math.Abs(GetInt(output[k], "x", -999) - cx) <= 10 &&
+                    Math.Abs(GetInt(output[k], "y", -999) - cy) <= 10 &&
+                    string.Equals(GetString(output[k], "n", ""), name, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            bool isTitlebarChrome = (!isOwnedPopup && cy < 55 && cx > 880);
+            bool looksModalAction = isOwnedPopup ||
+                (!isTitlebarChrome && info.ControlType == ControlType.Button && !string.IsNullOrEmpty(name) && ModalActionKeywords.Contains(name.Trim()));
+            int prio = isOwnedPopup ? 0 : (looksModalAction ? 1 : (isEdit ? 1 : 2));
+
+            output.Add(new Dictionary<string, object>
+            {
+                { "r", role },
+                { "n", name },
+                { "x", cx },
+                { "y", cy },
+                { "w", nw },
+                { "h", nh },
+                { "pw", info.IsPassword },
+                { "modal", looksModalAction },
+                { "_prio", prio }
+            });
+        }
+
+        private static void CollectUiaCachedBfs(
+            AutomationElement root,
+            Rectangle monitorBounds,
+            List<Dictionary<string, object>> output,
+            List<string> dialogTexts,
+            int maxNodes,
+            Stopwatch sw,
+            int budgetMs,
+            bool isOwnedPopup,
+            bool collectDialogTexts)
+        {
+            var cr = new CacheRequest();
+            cr.TreeScope = TreeScope.Element | TreeScope.Children;
+            cr.TreeFilter = Automation.ControlViewCondition;
+            cr.Add(AutomationElement.NameProperty);
+            cr.Add(AutomationElement.ControlTypeProperty);
+            cr.Add(AutomationElement.BoundingRectangleProperty);
+            cr.Add(AutomationElement.IsOffscreenProperty);
+            cr.Add(AutomationElement.IsEnabledProperty);
+            cr.Add(AutomationElement.IsPasswordProperty);
+
+            var queue = new Queue<AutomationElement>();
+            queue.Enqueue(root);
+            int expanded = 0;
+
+            while (queue.Count > 0 && output.Count < maxNodes && expanded < 70)
+            {
+                if (sw.ElapsedMilliseconds >= budgetMs) break;
+                var cur = queue.Dequeue();
+                expanded++;
+
+                AutomationElement cachedNode = null;
+                try
+                {
+                    cachedNode = cur.GetUpdatedCache(cr);
+                }
+                catch { continue; }
+                if (cachedNode == null) continue;
+
+                AutomationElementCollection children = null;
+                try { children = cachedNode.CachedChildren; } catch { continue; }
+                if (children == null) continue;
+
+                int limit = Math.Min(children.Count, 50);
+                for (int i = 0; i < limit && output.Count < maxNodes; i++)
+                {
+                    if (sw.ElapsedMilliseconds >= budgetMs) break;
+                    try
+                    {
+                        var child = children[i];
+                        var info = child.Cached;
+                        TryAddCachedElement(info, monitorBounds, output, dialogTexts, isOwnedPopup, collectDialogTexts);
+                        // 跳过已离屏、已禁用或零尺寸/屏幕外容器子树（避免 Chromium/Electron 隐藏后台标签页泄出幽灵控件）
+                        var cRect = info.BoundingRectangle;
+                        bool containerVisible = !info.IsOffscreen && info.IsEnabled &&
+                            !cRect.IsEmpty && !double.IsInfinity(cRect.Width) && !double.IsNaN(cRect.Width) &&
+                            cRect.Width >= 10 && cRect.Height >= 10 &&
+                            cRect.Right >= monitorBounds.Left && cRect.Left <= monitorBounds.Right &&
+                            cRect.Bottom >= monitorBounds.Top && cRect.Top <= monitorBounds.Bottom;
+                        if (containerVisible && queue.Count < 140)
+                        {
+                            var ct = info.ControlType;
+                            if (ct == ControlType.Pane || ct == ControlType.Group || ct == ControlType.Window ||
+                                ct == ControlType.Custom || ct == ControlType.ToolBar || ct == ControlType.Tab ||
+                                ct == ControlType.List || ct == ControlType.Menu || ct == ControlType.MenuBar ||
+                                ct == ControlType.Document || ct == ControlType.DataGrid || ct == ControlType.Tree)
+                            {
+                                queue.Enqueue(child);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static void CollectUiaElementsFast(
+            AutomationElement root,
+            Rectangle monitorBounds,
+            List<Dictionary<string, object>> output,
+            List<string> dialogTexts,
+            int maxNodes,
+            Stopwatch sw,
+            int budgetMs,
+            bool isOwnedPopup,
+            bool useDescendantsFindAll)
+        {
+            if (useDescendantsFindAll)
+            {
+                var cr = new CacheRequest();
+                cr.TreeScope = TreeScope.Element;
+                cr.Add(AutomationElement.NameProperty);
+                cr.Add(AutomationElement.ControlTypeProperty);
+                cr.Add(AutomationElement.BoundingRectangleProperty);
+                cr.Add(AutomationElement.IsOffscreenProperty);
+                cr.Add(AutomationElement.IsEnabledProperty);
+                cr.Add(AutomationElement.IsPasswordProperty);
+
+                if (isOwnedPopup && dialogTexts.Count < 6)
+                {
+                    try
+                    {
+                        using (cr.Activate())
+                        {
+                            var texts = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                            if (texts != null)
+                            {
+                                for (int i = 0; i < texts.Count && dialogTexts.Count < 6; i++)
+                                {
+                                    if (sw.ElapsedMilliseconds >= budgetMs) break;
+                                    try
+                                    {
+                                        var tInfo = texts[i].Cached;
+                                        if (!tInfo.IsOffscreen)
+                                        {
+                                            string txt = Truncate(tInfo.Name, 80);
+                                            if (!string.IsNullOrEmpty(txt) && !dialogTexts.Contains(txt)) dialogTexts.Add(txt);
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                AutomationElementCollection found = null;
+                try
+                {
+                    using (cr.Activate())
+                    {
+                        found = root.FindAll(TreeScope.Descendants, InteractiveUiaCondition);
+                    }
+                }
+                catch { found = null; }
+
+                if (found != null && found.Count > 0)
+                {
+                    int scanLimit = Math.Min(found.Count, 260);
+                    for (int i = 0; i < scanLimit && output.Count < maxNodes; i++)
+                    {
+                        if (sw.ElapsedMilliseconds >= budgetMs) break;
+                        try
+                        {
+                            TryAddCachedElement(found[i].Cached, monitorBounds, output, dialogTexts, isOwnedPopup, false);
+                        }
+                        catch { }
+                    }
+                    if (output.Count > 0) return;
+                }
+            }
+
+            // 大窗口 / Chromium 主窗：预算严格可控的单次批量 Cached-Children BFS
+            CollectUiaCachedBfs(root, monitorBounds, output, dialogTexts, maxNodes, sw, budgetMs, isOwnedPopup, isOwnedPopup);
+            if (output.Count == 0 && sw.ElapsedMilliseconds < budgetMs)
+            {
+                CollectUiaElements(root, monitorBounds, output, maxNodes, sw, budgetMs, isOwnedPopup);
+            }
+        }
+
         private static void CollectUiaElements(
             AutomationElement root,
             Rectangle monitorBounds,
             List<Dictionary<string, object>> output,
             int maxNodes,
             Stopwatch sw,
-            int budgetMs)
+            int budgetMs,
+            bool isOwnedPopup = false)
         {
             var walker = TreeWalker.ControlViewWalker;
             var queue = new Queue<AutomationElement>();
@@ -1272,13 +1844,21 @@ namespace SkydiveNative
                                 {
                                     int cx = ClampNorm(((rect.Left + rect.Width / 2.0) - monitorBounds.Left) * 1000.0 / Math.Max(1, monitorBounds.Width));
                                     int cy = ClampNorm(((rect.Top + rect.Height / 2.0) - monitorBounds.Top) * 1000.0 / Math.Max(1, monitorBounds.Height));
+                                    int nw = ClampNorm(rect.Width * 1000.0 / Math.Max(1, monitorBounds.Width));
+                                    int nh = ClampNorm(rect.Height * 1000.0 / Math.Max(1, monitorBounds.Height));
+                                    bool looksModalAction = isOwnedPopup ||
+                                        (info.ControlType == ControlType.Button && !string.IsNullOrEmpty(name) && ModalActionKeywords.Contains(name.Trim()));
                                     output.Add(new Dictionary<string, object>
                                     {
                                         { "r", ShortRole(info.ControlType) },
                                         { "n", name },
                                         { "x", cx },
                                         { "y", cy },
-                                        { "pw", info.IsPassword }
+                                        { "w", nw },
+                                        { "h", nh },
+                                        { "pw", info.IsPassword },
+                                        { "modal", looksModalAction },
+                                        { "_prio", isOwnedPopup ? 0 : (looksModalAction ? 1 : 2) }
                                     });
                                 }
                                 if (queue.Count < 180) queue.Enqueue(child);

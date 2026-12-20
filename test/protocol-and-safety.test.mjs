@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { StreamingActionParser, normalizeAction, parseCommandLine, formatUiaContext, formatActionShort } from '../lib/protocol.js'
+import { StreamingActionParser, normalizeAction, parseCommandLine, formatUiaContext, extractEnvSnapshot, formatEnvDiff, formatActionShort } from '../lib/protocol.js'
 import { assessActionRisk } from '../lib/safety.js'
 import { shouldDecomposeGoal, buildLongHorizonPlan, updateLongHorizonPlan, formatPlanForPrompt } from '../lib/planner.js'
 
@@ -70,30 +70,53 @@ test('normalizeAction clamps coordinates to 0..1000 and rejects malformed action
   assert.equal(normalizeAction({ a: 'type', t: '' }), null)
 })
 
-test('formatUiaContext computes compact delta against previous frame', () => {
+test('formatUiaContext retains full numbered elements across stateless frames and highlights [NEW] / [POPUP] / DIALOG_ALERT', () => {
   const cap1 = {
     foreground: { process: 'msedge', title: 'GitHub', focusName: 'Search', focusRole: 'Edit', focusIsPassword: false },
     cursor: { x: 100, y: 200 },
     elements: [
-      { r: 'Edit', n: 'Search', x: 300, y: 80, pw: false },
-      { r: 'Button', n: 'Sign in', x: 920, y: 80, pw: false },
+      { id: 1, r: 'Edit', n: 'Search', x: 300, y: 80, pw: false },
+      { id: 2, r: 'Button', n: 'Sign in', x: 920, y: 80, pw: false },
     ],
   }
   const r1 = formatUiaContext(cap1, null)
   assert.match(r1.text, /UIA\(2\):/)
-  assert.match(r1.text, /Edit "Search" @300,80/)
+  assert.match(r1.text, /\[1\] Edit "Search" @300,80/)
 
   const cap2 = {
     ...cap1,
+    dialogTexts: ['登录提醒', '你的登录状态已过期，请重新登录。'],
     elements: [
-      ...cap1.elements,
-      { r: 'Button', n: 'Create', x: 850, y: 150, pw: false },
+      { id: 1, r: 'Button', n: '确定', x: 560, y: 556, pw: false, modal: true },
+      ...cap1.elements.map((e, i) => ({ ...e, id: i + 2 })),
     ],
   }
   const r2 = formatUiaContext(cap2, r1.sigSet)
-  assert.match(r2.text, /UIA_DELTA\(\+1, same=2\):/)
-  assert.match(r2.text, /Button "Create" @850,150/)
-  assert.doesNotMatch(r2.text, /Sign in/)
+  assert.match(r2.text, /DIALOG_ALERT: 登录提醒 \| 你的登录状态已过期，请重新登录。/)
+  assert.match(r2.text, /UIA\(3, new=\+1\):/)
+  assert.match(r2.text, /\[1\] Button "确定" @560,556 \[POPUP\] \[NEW\]/)
+  // 无状态单轮推理必须保留已有按钮坐标，不得隐藏 Sign in
+  assert.match(r2.text, /\[3\] Button "Sign in" @920,80/)
+})
+
+test('Set-of-Mark element ID click DSL (`c #3`, `dc #1`, `rc #2`) parses and emits pre_move_id', () => {
+  assert.deepEqual(parseCommandLine('c #3'), { a: 'click', elId: 3 })
+  assert.deepEqual(parseCommandLine('dc [12]'), { a: 'double_click', elId: 12 })
+  assert.deepEqual(parseCommandLine('rc #2'), { a: 'right_click', elId: 2 })
+  assert.equal(formatActionShort({ a: 'click', elId: 3, x: 560, y: 556 }), 'click(#3@560,556)')
+
+  const begins = []
+  const actions = []
+  const parser = new StreamingActionParser({
+    onBegin: (b) => begins.push(b),
+    onAction: (a) => actions.push(a),
+  })
+  parser.push('c #3 ')
+  assert.deepEqual(begins, [{ kind: 'pre_move_id', a: 'click', elId: 3 }])
+  parser.push('\n')
+  assert.equal(actions.length, 1)
+  assert.equal(actions[0].elId, 3)
+  assert.equal(actions[0]._preMoved, true)
 })
 
 test('safety brake intercepts password fields, destructive clicks/commands, payments, and outbound send in <1ms', () => {
@@ -117,6 +140,23 @@ test('safety brake intercepts password fields, destructive clicks/commands, paym
   const rMsgSend = assessActionRisk({ a: 'key', k: 'ctrl+enter' }, { foreground: { process: 'Feishu', title: '飞书', focusIsPassword: false }, elements: [] })
   const rFeishuEnter = assessActionRisk({ a: 'key', k: 'enter' }, { foreground: { process: 'Feishu', title: '飞书', focusIsPassword: false }, elements: [] })
   const rStartEnter = assessActionRisk({ a: 'key', k: 'enter' }, { foreground: { process: 'SearchHost', title: '搜索', focusIsPassword: false }, elements: [] })
+  const rQqModalEnter = assessActionRisk(
+    { a: 'key', k: 'enter' },
+    {
+      foreground: { process: 'QQ', title: 'QQ', focusRole: 'Button', focusName: '确定', focusText: '', focusIsPassword: false },
+      dialogTexts: ['登录提醒', '你的登录状态已过期，请重新登录。'],
+      elements: [{ id: 1, r: 'Button', n: '确定', x: 560, y: 556, pw: false, modal: true }],
+    },
+    { prevTypedInWindow: false }
+  )
+  const rQqModalAfterType = assessActionRisk(
+    { a: 'key', k: 'enter' },
+    {
+      foreground: { process: 'QQ', title: 'QQ', focusRole: 'Edit', focusName: '', focusText: '你好', focusIsPassword: false },
+      elements: [{ id: 1, r: 'Button', n: '确定', x: 560, y: 556, pw: false, modal: true }],
+    },
+    { prevTypedInWindow: true }
+  )
   const rSafe = assessActionRisk({ a: 'click', x: 800, y: 900 }, cap)
   const dt = performance.now() - t0
 
@@ -137,6 +177,9 @@ test('safety brake intercepts password fields, destructive clicks/commands, paym
   assert.equal(rFeishuEnter.safe, false)
   assert.equal(rFeishuEnter.category, 'outbound_send')
   assert.equal(rStartEnter.safe, true)
+  assert.equal(rQqModalEnter.safe, true)
+  assert.equal(rQqModalAfterType.safe, false)
+  assert.equal(rQqModalAfterType.category, 'outbound_send')
   assert.equal(rSafe.safe, true)
   assert.ok(dt < 20, `safety brake should be sub-millisecond, took ${dt}ms`)
 })
@@ -184,6 +227,52 @@ test('Multi-line \\n typing, next milestone command, and long-horizon plan decom
   })
   assert.equal(updated.plan.length, 5)
   assert.equal(updated.activeIndex, 2)
+})
+
+test('formatEnvDiff computes structured Before -> After OS diffs across desktop, window, apps, and focus', () => {
+  const s1 = extractEnvSnapshot({
+    virtualDesktop: { index: 1, count: 1 },
+    foreground: { process: 'chrome', title: '新标签页 - Google Chrome', focusRole: 'Edit', focusName: '地址栏' },
+    openApps: ['chrome(新标签页)'],
+  })
+  const s2 = extractEnvSnapshot({
+    virtualDesktop: { index: 2, count: 2 },
+    foreground: { process: 'explorer', title: 'Program Manager', focusRole: '', focusName: '' },
+    openApps: [],
+  })
+  const d12 = formatEnvDiff(s1, s2)
+  assert.equal(d12.changed, true)
+  assert.equal(d12.desktopCreated, true)
+  assert.equal(d12.windowChanged, true)
+  assert.match(d12.line, /^ENV_DIFF: /)
+  assert.match(d12.line, /desktop=1\/1->2\/2\(NEW_CREATED\)/)
+  assert.match(d12.line, /fg=chrome->explorer "Program Manager"/)
+  assert.match(d12.line, /apps-=\[chrome\(新标签页\)\]/)
+
+  // 同进程内标题变化 + 新打开应用
+  const s3 = extractEnvSnapshot({
+    virtualDesktop: { index: 1, count: 1 },
+    foreground: { process: 'chrome', title: '博德之门 - Google 搜索', focusRole: 'Edit', focusName: '地址栏' },
+    openApps: ['chrome(博德之门)', 'steam(Steam)'],
+  })
+  const d13 = formatEnvDiff(s1, s3)
+  assert.match(d13.line, /title="新标签页 - Google Chrome"->"博德之门 - Google 搜索"/)
+  assert.match(d13.line, /apps\+=\[chrome\(博德之门\), steam\(Steam\)\]/)
+
+  // 同窗同标题焦点切换
+  const s4 = extractEnvSnapshot({
+    virtualDesktop: { index: 1, count: 1 },
+    foreground: { process: 'chrome', title: '新标签页 - Google Chrome', focusRole: 'Button', focusName: '搜索' },
+    openApps: ['chrome(新标签页)'],
+  })
+  const d14 = formatEnvDiff(s1, s4)
+  assert.equal(d14.windowChanged, false)
+  assert.match(d14.line, /focus=Edit "地址栏"->Button "搜索"/)
+
+  // 无变化时返回空行不占 Token
+  const dSame = formatEnvDiff(s1, s1)
+  assert.equal(dSame.changed, false)
+  assert.equal(dSame.line, '')
 })
 
 test('Inline say and model-initiated confirm DSL commands parse and format cleanly', () => {

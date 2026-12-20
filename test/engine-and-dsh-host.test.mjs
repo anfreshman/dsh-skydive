@@ -491,6 +491,100 @@ test('Windows UIPI elevated foreground window pauses immediately with clear guid
   await engine.dispose()
 })
 
+test('Engine resolves Set-of-Mark `c #id` clicks to exact UIA center coords and holds batch on unknown #id', async () => {
+  const fakeNative = new FakeNative([
+    {
+      foreground: { process: 'QQ', title: 'QQ', focusIsPassword: false },
+      dialogTexts: ['登录提醒', '你的登录状态已过期，请重新登录。'],
+      elements: [
+        { id: 1, r: 'Button', n: '确定', x: 562, y: 558, w: 68, h: 36, pw: false, modal: true },
+        { id: 2, r: 'Button', n: '关闭', x: 610, y: 402, w: 22, h: 22, pw: false, modal: true },
+      ],
+    },
+    {
+      foreground: { process: 'QQ', title: 'QQ', focusIsPassword: false },
+      elements: [{ id: 1, r: 'Button', n: '登录', x: 500, y: 620, w: 180, h: 42, pw: false }],
+    },
+    {
+      foreground: { process: 'QQ', title: 'QQ', focusIsPassword: false },
+      elements: [{ id: 1, r: 'Button', n: '登录', x: 500, y: 620, w: 180, h: 42, pw: false }],
+    },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c #1\n' }],
+      [{ type: 'text-delta', text: 'c #99\nt should_not_type\n' }],
+      [{ type: 'text-delta', text: 'done 弹窗已处理\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('关闭 QQ 登录过期弹窗')
+  assert.equal(snap.status, 'completed')
+
+  // Step 1: c #1 精确映射到 Button "确定" 的 UIA 中心 (562, 558)
+  const clickActs = fakeNative.actions.filter((a) => a.action === 'click')
+  assert.equal(clickActs.length, 1)
+  assert.equal(clickActs[0].x, 562)
+  assert.equal(clickActs[0].y, 558)
+
+  // Step 2: c #99 不存在时必须触发 BatchStatus.HELD，阻断同轮后续 type
+  const typeActs = fakeNative.actions.filter((a) => a.action === 'type' || a.action === 'type_delta')
+  assert.equal(typeActs.length, 0)
+  assert.ok(snap.history.some((l) => l.kind === 'batch_held' && l.error === 'unknown_el_id'))
+  await engine.dispose()
+})
+
+test('Virtual desktop creation injects DESKTOP_CHANGED and blocks consecutive duplicate ctrl+win+d', async () => {
+  const fakeNative = new FakeNative([
+    {
+      virtualDesktop: { index: 1, count: 1 },
+      foreground: { process: 'chrome', title: 'Chrome', focusIsPassword: false },
+      elements: [],
+    },
+    {
+      virtualDesktop: { index: 2, count: 2 },
+      changedPixels: 180000,
+      hammingDiff: 28,
+      foreground: { process: 'explorer', title: 'Program Manager', focusIsPassword: false },
+      elements: [],
+    },
+    {
+      virtualDesktop: { index: 2, count: 2 },
+      changedPixels: 0,
+      hammingDiff: 0,
+      foreground: { process: 'explorer', title: 'Program Manager', focusIsPassword: false },
+      elements: [],
+    },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'k ctrl+win+d\n' }],
+      // 模拟无思考模型看到空白桌面后误以为没成功，试图再按一次 win+ctrl+d（不同顺序也要归一化拦截！）
+      [{ type: 'text-delta', text: 'k win+ctrl+d\n' }],
+      [{ type: 'text-delta', text: 'done 已新建桌面 2\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('新建桌面')
+  assert.equal(snap.status, 'completed')
+
+  // 只实际发送了 1 次 ctrl+win+d，第 2 次被硬拦截，不会连建多个桌面
+  const keyActs = fakeNative.actions.filter((a) => a.action === 'key')
+  assert.equal(keyActs.length, 1)
+  assert.equal(keyActs[0].combo, 'ctrl+win+d')
+
+  // 第 2 步发给模型的文本中必须包含客观虚拟桌面变更信号与通用 ENV_DIFF
+  const step2Prompt = host.llmCalls[1]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step2Prompt, /desktop=2\/2/)
+  assert.match(step2Prompt, /ENV_DIFF: desktop=1\/1->2\/2\(NEW_CREATED\) \| fg=chrome->explorer/)
+  assert.match(step2Prompt, /DESKTOP_CHANGED: Virtual desktop changed 1\/1 -> 2\/2/)
+  assert.match(step2Prompt, /ACTION_ALREADY_SUCCEEDED: key\(ctrl\+win\+d\)/)
+  assert.ok(snap.history.some((l) => l.kind === 'blocked_repeat_create'))
+  await engine.dispose()
+})
+
 test('Live Windows native daemon smoke test (compile + ping + capture)', async () => {
   const b = ensureNativeBinary()
   assert.match(b.exePath, /SkydiveNative(-[a-f0-9]+)?\.exe$/)
@@ -500,8 +594,10 @@ test('Live Windows native daemon smoke test (compile + ping + capture)', async (
     assert.ok(ready.pid > 0)
     const p = await bridge.ping()
     assert.equal(p.ok, true)
-    const cap = await bridge.capture({ maxWidth: 1024, quality: 65, includeUia: true, uiaBudgetMs: 30 })
+    const cap = await bridge.capture({ maxWidth: 1024, quality: 65, includeUia: true, uiaBudgetMs: 55 })
     assert.equal(cap.ok, true)
+    assert.equal(cap.hasGrid, true)
+    assert.ok(cap.virtualDesktop && cap.virtualDesktop.count >= 1 && cap.virtualDesktop.index >= 1)
     assert.ok(cap.bytes > 1000)
     assert.ok(cap.width <= 1024)
   } finally {
