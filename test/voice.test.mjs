@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { apply } from '../lib/index.js'
 import { SkydiveEngine } from '../lib/engine.js'
 import { streamViaExternalHttp } from '../lib/llm-fast.js'
-import { cleanTranscript, interpretVoiceCommand, getVoiceStatus, transcribeWav } from '../lib/voice.js'
+import { cleanTranscript, interpretVoiceCommand, getVoiceStatus, transcribeWav, buildScreenContextForVoice } from '../lib/voice.js'
 
 class FakeNative extends EventEmitter {
   constructor(captures = [{}]) {
@@ -828,6 +828,102 @@ test('Streaming clause pipeline: speculative warmup (0 extra capture), non-block
   assert.equal(snap2.status, 'completed')
   const prompt3 = host.llmCalls[2].messages[0].content.at(-1).text
   assert.match(prompt3, /RECENT_CONTEXT: Just finished "帮我打开飞书/)
+
+  await engine.dispose()
+})
+
+test('General context-grounded ASR repair, idle noise ignore, and clarify -> confirm flow (zero hardcoded apps)', async () => {
+  const sampleCap = {
+    foreground: { process: 'chrome', title: 'Workspace Hub - Chrome', focusIsPassword: false },
+    openApps: ['chrome(Workspace Hub)', 'code(Editor)'],
+    trayApps: ['chat(Messenger)'],
+    elements: [
+      { id: 1, r: 'TabItem', n: 'Alpha Studio', x: 180, y: 20 },
+      { id: 2, r: 'Button', n: 'Build Mode', x: 420, y: 120 },
+      { id: 3, r: 'Button', n: 'Build Mode', x: 425, y: 120 }, // duplicate should be deduped
+    ],
+  }
+  const sc = buildScreenContextForVoice(sampleCap)
+  assert.match(sc, /fg=chrome "Workspace Hub - Chrome"/)
+  assert.match(sc, /open_apps=\[chrome\(Workspace Hub\), code\(Editor\)\]/)
+  assert.match(sc, /visible_labels=\[Alpha Studio \| Build Mode\]/)
+
+  const seenPrompts = []
+  const fakeNative = new FakeNative([sampleCap, sampleCap, sampleCap])
+  const host = createFakeHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c #1\ndone 已切到 Alpha Studio 并打开 Build Mode\n' }],
+      [{ type: 'text-delta', text: 'c #2\ndone 已按确认结果打开目标\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, {
+    native: fakeNative,
+    voiceInterpretImpl: async ({ prompt }) => {
+      seenPrompts.push(prompt)
+      if (prompt.includes('来你就这样方向了嗯')) {
+        return JSON.stringify({ intent: 'ignore', newGoal: '', steer: '', reply: '' })
+      }
+      if (prompt.includes('打开阿尔法必得')) {
+        assert.match(prompt, /SCREEN_CONTEXT:.*Alpha Studio \| Build Mode/)
+        return JSON.stringify({
+          intent: 'start',
+          newGoal: '切换到 Alpha Studio 标签页并打开 Build Mode',
+          steer: '',
+          reply: '收到，帮你切到 Alpha Studio 打开 Build Mode～',
+        })
+      }
+      if (prompt.includes('STATUS: awaiting_clarification')) {
+        assert.match(prompt, /PENDING_CLARIFICATION:.*suggestedGoal="打开 Build Mode"/)
+        return JSON.stringify({
+          intent: 'start',
+          newGoal: '打开 Build Mode',
+          steer: '',
+          reply: '好哒，这就打开 Build Mode～',
+        })
+      }
+      if (prompt.includes('打开那个模糊糊的东西')) {
+        return JSON.stringify({
+          intent: 'clarify',
+          newGoal: '打开 Build Mode',
+          steer: '',
+          reply: '没太听清，你是想打开 Build Mode 吗？',
+        })
+      }
+      return JSON.stringify({ intent: 'ignore', newGoal: '', steer: '', reply: '' })
+    },
+  })
+
+  // 预热帧提供实时屏幕上下文
+  await engine.warmupSpeculativeFrame()
+
+  // 1. 空闲态环境杂音 -> ignore，零误起飞、零动作
+  const rNoise = await engine.handleVoiceText('来你就这样方向了嗯。')
+  assert.equal(rNoise.intent, 'ignore')
+  assert.equal(engine.state.status, 'idle')
+  assert.equal(fakeNative.actions.length, 0)
+
+  // 2. 音近错字结合实时 SCREEN_CONTEXT 通用纠错后直接执行，且注入 GOAL_SOURCE=voice_asr
+  const rRepair = await engine.handleVoiceText('打开阿尔法必得')
+  assert.equal(rRepair.intent, 'start')
+  assert.equal(rRepair.goal, '切换到 Alpha Studio 标签页并打开 Build Mode')
+  const snap1 = await engine._runPromise
+  assert.equal(snap1.status, 'completed')
+  const visualPrompt1 = host.llmCalls[0].messages[0].content.at(-1).text
+  assert.match(visualPrompt1, /GOAL_SOURCE: voice_asr \(repaired from raw_asr="打开阿尔法必得"\)/)
+
+  // 3. 低置信度模糊语音 -> clarify 反问确认（绝不盲跑乱点），确认后再起飞！
+  const rClarify = await engine.handleVoiceText('打开那个模糊糊的东西')
+  assert.equal(rClarify.intent, 'clarify')
+  assert.equal(rClarify.suggestedGoal, '打开 Build Mode')
+  assert.equal(engine.state.lastPetReply, '没太听清，你是想打开 Build Mode 吗？')
+  assert.equal(host.llmCalls.length, 1) // 绝没有盲目触发视觉执行！
+
+  const rConfirm = await engine.handleVoiceText('对，就是那个')
+  assert.equal(rConfirm.intent, 'start')
+  assert.equal(rConfirm.goal, '打开 Build Mode')
+  const snap2 = await engine._runPromise
+  assert.equal(snap2.status, 'completed')
 
   await engine.dispose()
 })
