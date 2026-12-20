@@ -6,7 +6,7 @@ A full-duplex, real-time Skydive-style desktop agent and OS-level voice desktop-
 
 Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model required)** and **zero external npm dependencies**, featuring a **dual-speed architecture** (`Thinking OFF` for sub-second streaming execution + on-demand `Low-Think` visual completion reflection), **Set-of-Mark + live UIA control state + resolution-adaptive 2-stage Crop-Zoom**, cross-app **Computer Memory**, **zero-token static Proactive Watch Mode**, Soft Barge-in natural-language voice steering, a hardware-composited transparent desktop pet, a dual-layer sub-pixel freehand screen overlay, and `<1ms` local high-risk safety braking.
 
-> **Extensible Cross-Platform Architecture**: The core execution loop, streaming micro-action DSL, dual-speed reflector, Computer Memory, voice semantic router, and safety gate are OS-agnostic. OS interaction is decoupled behind a clean NDJSON native bridge — **Windows 10/11 (x64) is ready out of the box today**, with macOS / Linux native bridges on the roadmap.
+> **Cross-Platform Native Support (Windows + macOS)**: The core execution loop, streaming micro-action DSL, dual-speed reflector, Computer Memory, voice semantic router, and safety gate are OS-agnostic. OS interaction is decoupled behind a clean NDJSON native bridge with **built-in native daemons for both Windows 10/11 (C# / .NET) and macOS (Swift / ScreenCaptureKit / AXUIElement / CGEvent)**.
 
 <p align="center">
   <img src="assets/demo/dsh-skydive-preview.gif" width="760" alt="dsh-skydive Intro Demo" />
@@ -30,7 +30,7 @@ Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model req
 | **ScreenSpot-Pro (4K / Tiny Icons)** | **5.7×** accuracy gain over single-shot click | `z x y <target>` resolution-adaptive 2-stage 1:1 Crop-Zoom + optional `1920px` HD |
 | **Complex Multi-Tab HTML Form Suite** | **6 / 6 (100%)**, avg `12.7` steps / `21.4s` | Live UIA control state + atomic `sel #id <option>` + verified milestone handoff |
 | **Freehand Screen-Circle Mapping** | **0.15px** mean error (2560×1600 @ 150% DPI) | Dual-layer hardware-composited overlay + `WDA_EXCLUDEFROMCAPTURE` zero capture leak |
-| **Automated Test Suite** | **54 / 54** passing (`node --test`) | DSL, safety brake, grounding/zoom, Computer Memory, reflector, Watch & HTTP routes |
+| **Automated Test Suite** | **57 cross-platform tests** (Windows + macOS CI) | DSL, safety brake, grounding/zoom, Computer Memory, reflector, Watch & native daemons |
 
 ## ✨ Highlights
 
@@ -122,17 +122,20 @@ DSH Client (20ms Soft-VAD + Voice UI) ──POST /skydive/*──▶ DSH Host Pl
                                                              ├── lib/safety.js       (<1ms local high-risk safety brake + fail-closed gate)
                                                              ├── lib/http.js         (/skydive/* REST + SSE + memory/watch + pet assets)
                                                              ├── lib/tools.js        (4 native DSH tools)
-                                                             └── lib/native-bridge.js ◀──NDJSON──▶ OS Native Bridge (current: native/SkydiveNative.cs)
-                                                                                                     ├── Parallel capture + LockBits diff/fastHash + live UIA state
-                                                                                                     ├── Atomic dropdown selection + SendInput (SKYD) + LL hooks
-                                                                                                     ├── Hardware-composited transparent OS Desktop Pet
-                                                                                                     └── Dual-layer Sub-Pixel HUD & Freehand Overlay
+                                                             └── lib/native-bridge.js ◀──NDJSON──▶ OS Native Bridge (Windows: SkydiveNative.cs / macOS: SkydiveNativeMac.swift)
+                                                                                                     ├── Parallel capture + diff/fastHash + live accessibility tree (UIA / AXUIElement)
+                                                                                                     ├── Atomic dropdown + SKYD-tagged input injection (SendInput / CGEvent) + preempt tap
+                                                                                                     ├── Floating Desktop Pet (Windows layered / macOS built-in DSH overlay)
+                                                                                                     └── Dual-layer Sub-Pixel HUD & Freehand Overlay (Windows)
 ```
 
 ## 📋 Requirements & Platform Support
 
-- **Currently Ready**: Windows 10 / 11 (x64) with built-in `.NET Framework 4.x` (`csc.exe`, zero extra native toolchain required)
-- **Cross-Platform Roadmap**: Core agent engine and NDJSON bridge protocol are OS-decoupled; macOS / Linux native bridges can plug directly into `lib/native-bridge.js`
+- **Windows 10 / 11 (x64)**: uses built-in `.NET Framework 4.x` (`csc.exe`, zero extra native toolchain required).
+- **macOS 13+ (Apple Silicon & Intel)**:
+  - Requires Xcode Command Line Tools (`xcode-select --install`, provides built-in `swiftc`, zero external dependencies).
+  - Grant **Screen Recording** and **Accessibility** permissions to DeepSeek Harness (or your terminal) in **System Settings → Privacy & Security**, then restart DSH. Run `npm run doctor` to verify both permissions in one command.
+  - Uses the built-in DSH floating whale-girl pet UI automatically on macOS, with full voice control, safety brake, Computer Memory, dual-speed reflection, Crop-Zoom, and Watch Mode.
 - **Runtime**: Node.js `>= 22`
 - **Host**: DeepSeek Harness (`dsh >= 0.2.0-rc.1`)
 

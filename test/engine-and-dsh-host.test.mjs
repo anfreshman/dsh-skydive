@@ -790,7 +790,7 @@ test('Engine resolves sel #id dropdown action to UIA coordinates and falls back 
   await engine.dispose()
 })
 
-test('Live Windows native daemon smoke test (compile + ping + capture)', async () => {
+test('Live Windows native daemon smoke test (compile + ping + capture)', { skip: process.platform !== 'win32' }, async () => {
   const b = ensureNativeBinary()
   assert.match(b.exePath, /SkydiveNative(-[a-f0-9]+)?\.exe$/)
   const bridge = new NativeBridge()

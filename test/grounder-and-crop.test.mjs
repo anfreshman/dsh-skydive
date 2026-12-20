@@ -192,7 +192,7 @@ test('Engine executes pure-DS progressive 2-stage crop-zoom (z) with anti-drift 
   await engine.dispose()
 })
 
-test('Live Windows native `crop` RPC supports both 1:1 native 512x512 and 2x upscaled tight 256->512 patches', async () => {
+test('Live Windows native `crop` RPC supports both 1:1 native 512x512 and 2x upscaled tight 256->512 patches', { skip: process.platform !== 'win32' }, async () => {
   const bridge = new NativeBridge()
   try {
     await bridge.ensureStarted()

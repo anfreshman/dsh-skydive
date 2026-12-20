@@ -18,6 +18,7 @@
     "bin",
     "lib",
     "native/SkydiveNative.cs",
+    "native/SkydiveNativeMac.swift",
     "cordis.patch.yml",
     "docs",
     "README.md",
@@ -58,6 +59,8 @@
   },
   "keywords": [
     "dsh",
+    "macos",
+    "darwin",
     "dsh-plugin",
     "deepseek-harness",
     "skydive",

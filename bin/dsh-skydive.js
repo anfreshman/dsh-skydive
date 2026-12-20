@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * dsh-skydive CLI —— 本地编译原生 Helper、实测延迟、体检与一键挂入 DSH profile
+ * dsh-skydive CLI —— 跨平台（Windows / macOS）编译原生 Helper、实测延迟、体检与一键挂入 DSH profile
  *
  * 用法：
- *   node ./bin/dsh-skydive.js build-native   编译 SkydiveNative.exe
- *   node ./bin/dsh-skydive.js bench [N]      实测本机 N 帧采屏+缩放+JPEG+并行UIA耗时
- *   node ./bin/dsh-skydive.js doctor         检查 Node/.NET/DSH 环境状态
- *   node ./bin/dsh-skydive.js install-dsh    将本插件 link 挂载到 ~/.dsh/profiles/desktop（自动备份原配置）
- *   node ./bin/dsh-skydive.js uninstall-dsh  从 ~/.dsh/profiles/desktop 卸载本插件
+ *   node ./bin/dsh-skydive.js build-native   编译当前系统原生守护进程（Windows: .exe / macOS: Swift 二进制）
+ *   node ./bin/dsh-skydive.js bench [N]      实测本机 N 帧采屏+缩放+JPEG+并行控件树耗时
+ *   node ./bin/dsh-skydive.js doctor         检查 Node / 原生编译器 / 权限 / DSH 环境状态
+ *   node ./bin/dsh-skydive.js install-dsh    将本插件 link 挂载到 ~/.dsh/profiles/{desktop,web}（自动备份原配置）
+ *   node ./bin/dsh-skydive.js uninstall-dsh  从 ~/.dsh/profiles/{desktop,web} 卸载本插件
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from 'node:fs'
@@ -27,16 +27,23 @@ function desktopProfileDir() {
 
 async function runBench(frames = 6) {
   const b = ensureNativeBinary()
-  console.log(`[build] exe=${b.exePath} compiled=${b.compiled}`)
+  console.log(`[build] platform=${b.platform} exe=${b.exePath} compiled=${b.compiled}`)
   const bridge = new NativeBridge()
   const ready = await bridge.ensureStarted()
   console.log(`[ready] pid=${ready.pid} monitors=${ready.monitors} virtual=${ready.virtualScreen.width}x${ready.virtualScreen.height}`)
+  if (ready.permissions) {
+    console.log(`[permissions] accessibility=${ready.permissions.accessibility} screenRecording=${ready.permissions.screenRecording}`)
+  }
 
   const rows = []
   for (let i = 0; i < frames; i++) {
     const t0 = performance.now()
     const cap = await bridge.capture({ maxWidth: 1024, quality: 65, includeUia: true, uiaMaxNodes: 36, uiaBudgetMs: 30 })
     const rt = +(performance.now() - t0).toFixed(1)
+    if (!cap?.ok) {
+      console.error(`[bench] 第 ${i + 1} 帧采屏失败:`, cap?.message || cap?.error)
+      break
+    }
     rows.push({
       frame: i + 1,
       roundtripMs: rt,
@@ -47,19 +54,32 @@ async function runBench(frames = 6) {
       fg: cap.foreground.process,
     })
   }
-  console.table(rows)
-  const steady = rows.slice(1)
-  const avg = +(steady.reduce((s, r) => s + r.roundtripMs, 0) / Math.max(1, steady.length)).toFixed(1)
-  console.log(`稳态平均单帧总往返（含采图 + 缩放 + JPEG + 并行 UIA + IPC）：${avg} ms`)
+  if (rows.length) {
+    console.table(rows)
+    const steady = rows.slice(1)
+    const avg = +(steady.reduce((s, r) => s + r.roundtripMs, 0) / Math.max(1, steady.length)).toFixed(1)
+    console.log(`稳态平均单帧总往返（含采图 + 缩放 + JPEG + 并行控件树 + IPC）：${avg} ms`)
+  }
   await bridge.dispose()
 }
 
-function runDoctor() {
+async function runDoctor() {
   console.log('Node:', process.version, 'Platform:', process.platform, process.arch)
   console.log('Package root:', PKG_ROOT)
   try {
     const b = ensureNativeBinary()
-    console.log('Native helper:', b.exePath, '(OK)')
+    console.log('Native helper:', b.exePath, `(OK, platform=${b.platform})`)
+    if (process.platform === 'darwin') {
+      const bridge = new NativeBridge()
+      try {
+        const ready = await bridge.ensureStarted()
+        const perms = ready?.permissions || {}
+        console.log(`macOS Screen Recording: ${perms.screenRecording ? 'GRANTED' : 'DENIED (请在 系统设置 → 隐私与安全性 → 屏幕录制 中勾选 DeepSeek Harness / 终端)'}`)
+        console.log(`macOS Accessibility:    ${perms.accessibility ? 'GRANTED' : 'DENIED (请在 系统设置 → 隐私与安全性 → 辅助功能 中勾选 DeepSeek Harness / 终端)'}`)
+      } finally {
+        await bridge.dispose()
+      }
+    }
   } catch (err) {
     console.error('Native helper ERROR:', err.message)
   }
@@ -145,7 +165,7 @@ switch (cmd) {
     break
   }
   case 'doctor':
-    runDoctor()
+    await runDoctor()
     break
   case 'install-dsh':
     installToDsh(process.argv[3] || 'all')
@@ -156,8 +176,8 @@ switch (cmd) {
   default:
     console.log(`dsh-skydive CLI
 用法:
-  npm run build:native   编译原生 Windows 守护进程 SkydiveNative.exe
-  npm run bench          实测本机采屏 + 并行 UIA 耗时
-  npm run doctor         检查本机环境与 DSH 挂载状态
-  npm run install:dsh    自动备份并挂载到 ~/.dsh/profiles/desktop`)
+  npm run build:native   编译当前系统原生守护进程（Windows .exe / macOS Swift）
+  npm run bench          实测本机采屏 + 并行控件树耗时
+  npm run doctor         检查本机环境、系统权限与 DSH 挂载状态
+  npm run install:dsh    自动备份并挂载到 ~/.dsh/profiles/{desktop,web}`)
 }

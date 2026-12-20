@@ -6,7 +6,7 @@
 
 全程 **纯 DeepSeek 驱动（零本地 GPU 定位模型）**、**零外部 npm 依赖**，采用**双速架构**（执行期强制关闭思考 `Thinking OFF` 压低首字延迟，多步完工按需 `Low-Think` 视觉自审防漏步），结合 **Set-of-Mark + 实时 UIA 控件状态 + 分辨率自适应两段式 Crop-Zoom**、**跨应用电脑记忆（Computer Memory）**、**零 Token 静态盯屏监听（Watch Mode）**、**Soft Barge-in 零关键字自然语音指挥**、硬件合成透明鲸鱼娘桌宠、双层亚像素屏幕画圈标注，以及 `<1ms` 本地高危自动刹车。
 
-> **跨平台可扩展架构**：核心状态机、流式微指令 DSL、双速自审、电脑记忆、语音语义路由与安全门禁均与操作系统解耦；原生桌面桥接层采用独立协议接口，**当前已完整适配 Windows 10/11 (x64)**，后续可扩展至 macOS / Linux 原生桥接实现。
+> **跨平台支持（Windows + macOS）**：核心状态机、流式微指令 DSL、双速自审、电脑记忆、语音语义路由与安全门禁均与操作系统解耦；原生桌面桥接层采用统一 NDJSON 协议，**已内置 Windows 10/11（C# / .NET）与 macOS（Swift / ScreenCaptureKit / AXUIElement / CGEvent）双平台原生实现**。
 
 <p align="center">
   <img src="assets/demo/dsh-skydive-preview.gif" width="760" alt="dsh-skydive 介绍演示" />
@@ -30,7 +30,7 @@
 | **ScreenSpot-Pro（4K / 小图标）** | 较单步直点提升 **5.7×** | `z x y <目标>` 分辨率自适应两段式局部 1:1 放大 + 可选 `1920px` 高清采屏 |
 | **复杂多标签 HTML 表单长程套件** | **6 / 6（100%）**，均值 `12.7` 步 / `21.4s` | 实时 UIA 控件值/开关状态注入 + 原子下拉原语 `sel #id <选项>` + 里程碑交接验证 |
 | **屏幕手绘画圈映射精度** | 均值误差 **0.15px**（2560×1600 @ 150% DPI） | 双层原生硬件合成画布 + `WDA_EXCLUDEFROMCAPTURE` 零截屏污染 |
-| **自动化回归测试** | **54 / 54** 全绿（`node --test`） | 覆盖 DSL、安全刹车、定位缩放、电脑记忆、双速自审、Watch 与 HTTP 路由 |
+| **自动化回归测试** | **57 项跨平台用例**（Windows + macOS 双平台 CI） | 覆盖 DSL、安全刹车、定位缩放、电脑记忆、双速自审、Watch 与原生守护进程 |
 
 ## ✨ 核心特性
 
@@ -122,17 +122,20 @@ DSH 前端 (20ms Soft-VAD + 语音控制) ──POST /skydive/*──▶ DSH 插
                                                           ├── lib/safety.js        (<1ms 本地高危自动刹车 + Fail-Closed 门禁)
                                                           ├── lib/http.js          (/skydive/* REST + SSE + memory/watch + 桌宠静态资源)
                                                           ├── lib/tools.js         (4 个原生 DSH 工具)
-                                                          └── lib/native-bridge.js ◀──NDJSON──▶ OS 原生桥接层 (当前: native/SkydiveNative.cs)
-                                                                                                  ├── 并行采屏 + LockBits 差分/fastHash + UIA 实时控件状态
-                                                                                                  ├── 原子下拉选择 + SendInput (SKYD 指纹) + 低级钩子急停
-                                                                                                  ├── 硬件合成透明桌面桌宠
-                                                                                                  └── 双层亚像素屏幕 HUD & 手绘画圈画布
+                                                          └── lib/native-bridge.js ◀──NDJSON──▶ OS 原生桥接层 (Windows: SkydiveNative.cs / macOS: SkydiveNativeMac.swift)
+                                                                                                  ├── 并行采屏 + 差分/fastHash + 实时控件树 (UIA / AXUIElement)
+                                                                                                  ├── 原子下拉选择 + 带 SKYD 指纹的键鼠注入 (SendInput / CGEvent) + 抢占钩子
+                                                                                                  ├── 透明桌宠 (Windows 硬件合成 / macOS DSH 内嵌浮窗)
+                                                                                                  └── 双层亚像素屏幕 HUD & 手绘画圈画布 (Windows)
 ```
 
 ## 📋 运行环境与平台支持
 
-- **当前已就绪平台**：Windows 10 / 11 (x64)，系统内置 `.NET Framework 4.x`（`csc.exe`，免装额外编译工具链）
-- **跨平台路线图**：核心控制引擎与桥接协议已与平台解耦，后续将按相同 NDJSON 桥接协议扩展 macOS / Linux 原生适配器
+- **Windows 10 / 11 (x64)**：使用系统内置 `.NET Framework 4.x`（`csc.exe`），免装额外编译工具链。
+- **macOS 13+（Apple Silicon / Intel）**：
+  - 首次编译需安装 Apple 命令行工具：`xcode-select --install`（内置 `swiftc`，零第三方依赖）。
+  - 首次运行请在 **系统设置 → 隐私与安全性** 中为 DeepSeek Harness（或终端）勾选 **「屏幕录制」** 与 **「辅助功能」** 权限后重启 DSH，可用 `npm run doctor` 一键检查权限状态。
+  - macOS 端桌宠自动启用 DSH 内置悬浮鲸鱼娘气泡，支持语音指令、高危确认、跨应用 Computer Memory、双速自审、Crop-Zoom 精点与 Watch 监听。
 - **运行时**：Node.js `>= 22`
 - **宿主**：DeepSeek Harness（`dsh >= 0.2.0-rc.1`）
 
