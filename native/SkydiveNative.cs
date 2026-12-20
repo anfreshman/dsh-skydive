@@ -2049,6 +2049,9 @@ namespace SkydiveNative
                         }
                         long lastHashCheckMs = 0;
                         bool wokeEarly = false;
+                        bool changeDetected = false;
+                        long changeAtMs = 0;
+                        ulong prevAnimHash = startHash;
 
                         while (waitSw.ElapsedMilliseconds < ms)
                         {
@@ -2056,27 +2059,57 @@ namespace SkydiveNative
                             if (rem <= 0) break;
                             Thread.Sleep((int)Math.Min(25, rem));
 
-                            // 至少等 120ms 后，若前台窗口发生切换或画面发生真正大幅变化（同源 64px 哈希对比），立刻早醒！
+                            // 至少等 120ms 后监测窗口切换或画面大幅变化；一旦检测到变化，再确认一拍动画稳定（最多 240ms）再早醒，避免截到半动画残帧与过期 UIA！
                             if (waitSw.ElapsedMilliseconds >= 120)
                             {
-                                IntPtr curFg = GetForegroundWindow();
-                                if (curFg != IntPtr.Zero && curFg != startFg)
+                                if (!changeDetected)
                                 {
-                                    Thread.Sleep(60);
-                                    wokeEarly = true;
-                                    break;
+                                    IntPtr curFg = GetForegroundWindow();
+                                    if (curFg != IntPtr.Zero && curFg != startFg)
+                                    {
+                                        changeDetected = true;
+                                        changeAtMs = waitSw.ElapsedMilliseconds;
+                                        lastHashCheckMs = changeAtMs;
+                                        if (!_lastMonitorBounds.IsEmpty)
+                                        {
+                                            using (var s0 = CaptureScaledGdi(_lastMonitorBounds, 64)) prevAnimHash = ComputeDHash(s0);
+                                        }
+                                        continue;
+                                    }
+                                    if (hasStartHash && !_lastMonitorBounds.IsEmpty && (waitSw.ElapsedMilliseconds - lastHashCheckMs) >= 100)
+                                    {
+                                        lastHashCheckMs = waitSw.ElapsedMilliseconds;
+                                        using (var small = CaptureScaledGdi(_lastMonitorBounds, 64))
+                                        {
+                                            ulong ch = ComputeDHash(small);
+                                            if (HammingDistance(startHash, ch) >= 4)
+                                            {
+                                                changeDetected = true;
+                                                changeAtMs = waitSw.ElapsedMilliseconds;
+                                                prevAnimHash = ch;
+                                                continue;
+                                            }
+                                        }
+                                    }
                                 }
-                                if (hasStartHash && !_lastMonitorBounds.IsEmpty && (waitSw.ElapsedMilliseconds - lastHashCheckMs) >= 120)
+                                else if ((waitSw.ElapsedMilliseconds - lastHashCheckMs) >= 85)
                                 {
                                     lastHashCheckMs = waitSw.ElapsedMilliseconds;
+                                    long settleElapsed = waitSw.ElapsedMilliseconds - changeAtMs;
+                                    if (_lastMonitorBounds.IsEmpty || settleElapsed >= 240)
+                                    {
+                                        wokeEarly = true;
+                                        break;
+                                    }
                                     using (var small = CaptureScaledGdi(_lastMonitorBounds, 64))
                                     {
                                         ulong ch = ComputeDHash(small);
-                                        if (HammingDistance(startHash, ch) >= 4)
+                                        if (HammingDistance(prevAnimHash, ch) <= 2)
                                         {
                                             wokeEarly = true;
                                             break;
                                         }
+                                        prevAnimHash = ch;
                                     }
                                 }
                             }
