@@ -33,6 +33,7 @@ private var hasLastDHash: Bool = false
 private var lastDiffGray: [UInt8] = []
 private var lastMonitorBounds: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
 private var lastDisplayID: CGDirectDisplayID = CGMainDisplayID()
+private var lastWindowMap: [Int: (pid: pid_t, title: String, process: String)] = [:]
 
 private var armed: Bool = false
 private var injecting: Bool = false
@@ -450,7 +451,7 @@ private func mapAxRole(_ axRole: String, _ subrole: String) -> String? {
     if subrole == "AXSecureTextField" { return "Edit" }
     switch axRole {
     case "AXButton": return "Button"
-    case "AXTextField", "AXTextArea", "AXSearchField": return "Edit"
+    case "AXTextField", "AXTextArea", "AXSearchField", "AXIncrementor": return "Edit"
     case "AXComboBox", "AXPopUpButton", "AXMenuButton": return "ComboBox"
     case "AXCheckBox": return "CheckBox"
     case "AXRadioButton": return "RadioButton"
@@ -958,6 +959,76 @@ private func handleCrop(_ req: [String: Any]) -> [String: Any] {
     ]
 }
 
+private func collectOpenWindows(frontPid: pid_t?) -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    var winMap: [Int: (pid: pid_t, title: String, process: String)] = [:]
+    guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return out
+    }
+    var seenKeys = Set<String>()
+    for w in infoList {
+        let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer != 0 { continue }
+        let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+        let title = (w[kCGWindowName as String] as? String) ?? ""
+        let pid = pid_t((w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+        if owner.isEmpty || pid <= 0 { continue }
+        if let bDict = w[kCGWindowBounds as String] as? [String: Any],
+           let ww = (bDict["Width"] as? NSNumber)?.doubleValue,
+           let wh = (bDict["Height"] as? NSNumber)?.doubleValue,
+           (ww < 120 || wh < 80) {
+            continue
+        }
+        let dispTitle = title.isEmpty ? owner : truncateStr(title, 68)
+        let dedupKey = "\(pid)::\(dispTitle)"
+        if seenKeys.contains(dedupKey) { continue }
+        seenKeys.insert(dedupKey)
+        let wid = out.count + 1
+        let winNum = (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? wid
+        winMap[wid] = (pid: pid, title: dispTitle, process: owner)
+        out.append([
+            "id": wid,
+            "handle": String(winNum),
+            "pid": Int(pid),
+            "process": owner,
+            "title": dispTitle,
+            "active": (frontPid != nil && pid == frontPid && out.isEmpty),
+            "minimized": false,
+        ])
+        if out.count >= 16 { break }
+    }
+    stateLock.lock()
+    lastWindowMap = winMap
+    stateLock.unlock()
+    return out
+}
+
+private func activateExistingMacWindow(winId: Int, pidArg: Int32) -> (ok: Bool, title: String) {
+    stateLock.lock()
+    let entry = lastWindowMap[winId]
+    stateLock.unlock()
+    let targetPid = entry?.pid ?? pid_t(pidArg)
+    let targetTitle = entry?.title ?? ""
+    guard targetPid > 0, let app = NSRunningApplication(processIdentifier: targetPid) else {
+        return (false, "")
+    }
+    app.activate(options: [.activateIgnoringOtherApps])
+    if AXIsProcessTrusted() {
+        let appEl = AXUIElementCreateApplication(targetPid)
+        if let wins = axCopyAttr(appEl, kAXWindowsAttribute) as? [AXUIElement] {
+            for win in wins {
+                let t = axString(win, kAXTitleAttribute)
+                if !targetTitle.isEmpty && (t == targetTitle || t.contains(targetTitle) || targetTitle.contains(t)) {
+                    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                    break
+                }
+            }
+        }
+    }
+    usleep(120_000)
+    return (true, targetTitle.isEmpty ? (app.localizedName ?? "") : targetTitle)
+}
+
 private func handleCapture(_ req: [String: Any]) -> [String: Any] {
     let tTotal = nowMs()
     if !CGPreflightScreenCaptureAccess() {
@@ -1065,6 +1136,7 @@ private func handleCapture(_ req: [String: Any]) -> [String: Any] {
         "foreground": axData.foreground,
         "dialogTexts": axData.dialogTexts,
         "openApps": axData.openApps,
+        "openWindows": collectOpenWindows(frontPid: NSWorkspace.shared.frontmostApplication?.processIdentifier),
         "trayApps": [] as [String],
         "elements": axData.elements,
         "timingMs": [
@@ -1170,6 +1242,14 @@ private func handleAction(_ req: [String: Any]) -> [String: Any] {
     case "key":
         let combo = getString(req, "combo")
         if !combo.isEmpty { sendKeyCombo(combo) }
+    case "switch_window":
+        let wid = getInt(req, "winId", 0)
+        let pidArg = Int32(getInt(req, "pid", 0))
+        let res = activateExistingMacWindow(winId: wid, pidArg: pidArg)
+        if !res.ok {
+            return ["ok": false, "error": "window_not_found", "ms": Double(nowMs() - t0)]
+        }
+        return ["ok": true, "action": "switch_window", "switchedTo": res.title, "ms": Double(nowMs() - t0)]
     case "wait":
         let ms = max(50, min(5000, getInt(req, "ms", 500)))
         let deadline = nowMs() + Int64(ms)

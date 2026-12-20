@@ -181,6 +181,36 @@ namespace SkydiveNative
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+        private const int DWMWA_CLOAKED = 14;
+        private static Dictionary<int, IntPtr> _lastWindowMap = new Dictionary<int, IntPtr>();
+        private static RECT _lastFgWinRect;
+        private static bool _hasLastFgWinRect = false;
+
+        private static bool IsMainWindowChromeControl(System.Windows.Rect rect, string name, bool isOwnedPopup)
+        {
+            if (isOwnedPopup || !_hasLastFgWinRect) return false;
+            double topOffset = rect.Top - _lastFgWinRect.top;
+            double rightOffset = _lastFgWinRect.right - rect.Right;
+            if (topOffset >= -8 && topOffset <= 125)
+            {
+                if (rightOffset >= -8 && rightOffset <= 240) return true;
+                string trimmed = (name ?? "").Trim();
+                if (trimmed.Equals("关闭", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Equals("Close", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Equals("最小化", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Equals("Minimize", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Equals("最大化", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Equals("Maximize", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Equals("还原", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Equals("Restore", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -329,7 +359,8 @@ namespace SkydiveNative
         {
             ControlType.Button, ControlType.Edit, ControlType.Hyperlink, ControlType.MenuItem,
             ControlType.TabItem, ControlType.CheckBox, ControlType.RadioButton, ControlType.ComboBox,
-            ControlType.ListItem, ControlType.Document, ControlType.TreeItem, ControlType.SplitButton
+            ControlType.ListItem, ControlType.Document, ControlType.TreeItem, ControlType.SplitButton,
+            ControlType.Spinner
         };
 
         [STAThread]
@@ -707,26 +738,45 @@ namespace SkydiveNative
                    cls.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void ListAppContext(out List<string> openApps, out List<string> trayApps)
+        private static bool IsWindowCloaked(IntPtr hWnd)
+        {
+            try
+            {
+                int cloaked = 0;
+                int hr = DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int));
+                return hr == 0 && cloaked != 0;
+            }
+            catch { return false; }
+        }
+
+        private static void ListAppContext(
+            IntPtr fgHwnd,
+            out List<string> openApps,
+            out List<string> trayApps,
+            out List<Dictionary<string, object>> openWindows)
         {
             var seenOpen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var seenTray = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var pidCache = new Dictionary<uint, string>();
             openApps = new List<string>();
             trayApps = new List<string>();
+            openWindows = new List<Dictionary<string, object>>();
+            var winMap = new Dictionary<int, IntPtr>();
 
             var openList = openApps;
             var trayList = trayApps;
+            var winList = openWindows;
 
             EnumWindows((hWnd, lParam) =>
             {
-                var sb = new StringBuilder(128);
+                var sb = new StringBuilder(160);
                 if (GetWindowText(hWnd, sb, sb.Capacity) <= 0) return true;
                 string rawTitle = sb.ToString();
                 if (IsSystemAuxTitle(rawTitle)) return true;
                 string cls = GetWindowClassNameFast(hWnd);
                 if (IsShellDesktopOrTaskbarClass(cls)) return true;
                 string title = Truncate(rawTitle, 36);
+                string winTitle = Truncate(rawTitle, 68);
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
@@ -738,6 +788,28 @@ namespace SkydiveNative
                 string key = proc == "ApplicationFrameHost" ? ("UWP:" + title) : proc;
                 if (vis)
                 {
+                    if (!IsWindowCloaked(hWnd))
+                    {
+                        bool iconic = IsIconic(hWnd);
+                        RECT wr;
+                        GetWindowRect(hWnd, out wr);
+                        int ww = Math.Max(0, wr.right - wr.left);
+                        int wh = Math.Max(0, wr.bottom - wr.top);
+                        if ((iconic || (ww >= 120 && wh >= 80)) && winList.Count < 16)
+                        {
+                            int wid = winList.Count + 1;
+                            winMap[wid] = hWnd;
+                            winList.Add(new Dictionary<string, object>
+                            {
+                                { "id", wid },
+                                { "handle", hWnd.ToInt64().ToString() },
+                                { "process", proc },
+                                { "title", winTitle },
+                                { "active", hWnd == fgHwnd },
+                                { "minimized", iconic }
+                            });
+                        }
+                    }
                     if (seenOpen.Add(key) && openList.Count < 14)
                     {
                         openList.Add(proc + "(" + title + ")");
@@ -761,6 +833,44 @@ namespace SkydiveNative
                 }
                 return true;
             }, IntPtr.Zero);
+
+            _lastWindowMap = winMap;
+        }
+
+        private static bool ActivateExistingWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
+            try
+            {
+                if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+                else ShowWindow(hWnd, SW_SHOW);
+
+                IntPtr curFg = GetForegroundWindow();
+                uint fgTid = 0;
+                uint tgtTid = 0;
+                uint curTid = GetCurrentThreadId();
+                uint tmpPid;
+                if (curFg != IntPtr.Zero) fgTid = GetWindowThreadProcessId(curFg, out tmpPid);
+                tgtTid = GetWindowThreadProcessId(hWnd, out tmpPid);
+
+                bool attachedFg = false;
+                bool attachedTgt = false;
+                try
+                {
+                    if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
+                    if (tgtTid != 0 && tgtTid != curTid) attachedTgt = AttachThreadInput(curTid, tgtTid, true);
+                    BringWindowToTop(hWnd);
+                    SetForegroundWindow(hWnd);
+                }
+                finally
+                {
+                    if (attachedTgt) AttachThreadInput(curTid, tgtTid, false);
+                    if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+                }
+                Thread.Sleep(110);
+                return GetForegroundWindow() == hWnd || IsWindowVisible(hWnd);
+            }
+            catch { return false; }
         }
 
         private static Screen ResolveTargetScreen(out IntPtr fgHwnd, out string fgTitle, out string fgProc)
@@ -1197,7 +1307,8 @@ namespace SkydiveNative
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton)
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Spinner)
         );
 
         private static readonly Condition DialogContainerCondition = new OrCondition(
@@ -1455,6 +1566,7 @@ namespace SkydiveNative
                         var localEls = new List<Dictionary<string, object>>();
                         var localDialogs = new List<string>();
                         var hwnds = ResolveUiaTargetWindows(targetHwnd);
+                        _hasLastFgWinRect = (targetHwnd != IntPtr.Zero && GetWindowRect(targetHwnd, out _lastFgWinRect));
 
                         Action publishUiaSnapshot = () =>
                         {
@@ -1629,7 +1741,8 @@ namespace SkydiveNative
             _hasLastDHash = true;
 
             List<string> openApps, trayApps;
-            ListAppContext(out openApps, out trayApps);
+            List<Dictionary<string, object>> openWindows;
+            ListAppContext(fgHwnd, out openApps, out trayApps, out openWindows);
             var virtualDesktop = GetVirtualDesktopInfo();
 
             swTotal.Stop();
@@ -1674,6 +1787,7 @@ namespace SkydiveNative
                 },
                 { "dialogTexts", dialogSnap },
                 { "openApps", openApps },
+                { "openWindows", openWindows },
                 { "trayApps", trayApps },
                 { "elements", elementsSnap },
                 { "timingMs", new Dictionary<string, object>
@@ -1710,7 +1824,7 @@ namespace SkydiveNative
             }
 
             if (!InteractiveTypes.Contains(info.ControlType) || info.ControlType == ControlType.Document) return;
-            bool isEdit = (info.ControlType == ControlType.Edit || info.ControlType == ControlType.ComboBox);
+            bool isEdit = (info.ControlType == ControlType.Edit || info.ControlType == ControlType.ComboBox || info.ControlType == ControlType.Spinner);
             if (string.IsNullOrEmpty(name) && !isEdit && !info.IsPassword) return;
 
             int cx = ClampNorm(((rect.Left + rect.Width / 2.0) - monitorBounds.Left) * 1000.0 / Math.Max(1, monitorBounds.Width));
@@ -1780,11 +1894,11 @@ namespace SkydiveNative
             }
             catch { }
 
-            bool isTitlebarChrome = (!isOwnedPopup && cy < 55 && cx > 880);
+            bool isTitlebarChrome = IsMainWindowChromeControl(rect, name, isOwnedPopup);
             bool looksModalAction = isOwnedPopup ||
                 (!isTitlebarChrome && info.ControlType == ControlType.Button && !string.IsNullOrEmpty(name) && ModalActionKeywords.Contains(name.Trim()));
             bool isFormControl = isEdit || info.ControlType == ControlType.CheckBox || info.ControlType == ControlType.RadioButton;
-            int prio = isOwnedPopup ? 0 : (looksModalAction ? 1 : (isFormControl ? 1 : 2));
+            int prio = isOwnedPopup ? 0 : (isTitlebarChrome ? 3 : (looksModalAction ? 1 : (isFormControl ? 1 : 2)));
 
             var item = new Dictionary<string, object>
             {
@@ -2011,14 +2125,15 @@ namespace SkydiveNative
                             {
                                 bool interesting = InteractiveTypes.Contains(info.ControlType);
                                 string name = Truncate(info.Name, 50);
-                                if (interesting && (!string.IsNullOrEmpty(name) || info.ControlType == ControlType.Edit || info.IsPassword))
+                                if (interesting && (!string.IsNullOrEmpty(name) || info.ControlType == ControlType.Edit || info.ControlType == ControlType.Spinner || info.IsPassword))
                                 {
                                     int cx = ClampNorm(((rect.Left + rect.Width / 2.0) - monitorBounds.Left) * 1000.0 / Math.Max(1, monitorBounds.Width));
                                     int cy = ClampNorm(((rect.Top + rect.Height / 2.0) - monitorBounds.Top) * 1000.0 / Math.Max(1, monitorBounds.Height));
                                     int nw = ClampNorm(rect.Width * 1000.0 / Math.Max(1, monitorBounds.Width));
                                     int nh = ClampNorm(rect.Height * 1000.0 / Math.Max(1, monitorBounds.Height));
+                                    bool isTitlebarChrome = IsMainWindowChromeControl(rect, name, isOwnedPopup);
                                     bool looksModalAction = isOwnedPopup ||
-                                        (info.ControlType == ControlType.Button && !string.IsNullOrEmpty(name) && ModalActionKeywords.Contains(name.Trim()));
+                                        (!isTitlebarChrome && info.ControlType == ControlType.Button && !string.IsNullOrEmpty(name) && ModalActionKeywords.Contains(name.Trim()));
                                     output.Add(new Dictionary<string, object>
                                     {
                                         { "r", ShortRole(info.ControlType) },
@@ -2029,7 +2144,7 @@ namespace SkydiveNative
                                         { "h", nh },
                                         { "pw", info.IsPassword },
                                         { "modal", looksModalAction },
-                                        { "_prio", isOwnedPopup ? 0 : (looksModalAction ? 1 : 2) }
+                                        { "_prio", isOwnedPopup ? 0 : (isTitlebarChrome ? 3 : (looksModalAction ? 1 : 2)) }
                                     });
                                 }
                                 if (queue.Count < 180) queue.Enqueue(child);
@@ -2337,12 +2452,73 @@ namespace SkydiveNative
                     {
                         int x = GetInt(req, "x", -1);
                         int y = GetInt(req, "y", -1);
-                        if (x >= 0 && y >= 0) MoveNorm(x, y);
+                        if (x >= 0 && y >= 0)
+                        {
+                            MoveNorm(x, y);
+                        }
+                        else
+                        {
+                            IntPtr fgW = GetForegroundWindow();
+                            RECT fr;
+                            POINT cp;
+                            if (fgW != IntPtr.Zero && GetWindowRect(fgW, out fr) && GetCursorPos(out cp))
+                            {
+                                bool inside = cp.x >= fr.left + 12 && cp.x <= fr.right - 12 && cp.y >= fr.top + 80 && cp.y <= fr.bottom - 12;
+                                if (!inside && (fr.right - fr.left) > 120 && (fr.bottom - fr.top) > 120 && !_lastMonitorBounds.IsEmpty)
+                                {
+                                    int cx = (fr.left + fr.right) / 2;
+                                    int cy = (fr.top + fr.bottom) / 2;
+                                    int nx = Math.Max(0, Math.Min(1000, (int)Math.Round((cx - _lastMonitorBounds.Left) * 1000.0 / Math.Max(1, _lastMonitorBounds.Width))));
+                                    int ny = Math.Max(0, Math.Min(1000, (int)Math.Round((cy - _lastMonitorBounds.Top) * 1000.0 / Math.Max(1, _lastMonitorBounds.Height))));
+                                    MoveNorm(nx, ny);
+                                }
+                            }
+                        }
                         int dy = GetInt(req, "dy", 0);
                         int dx = GetInt(req, "dx", 0);
                         if (dy != 0) SendMouseFlags(MOUSEEVENTF_WHEEL, unchecked((uint)(dy * 120)));
                         if (dx != 0) SendMouseFlags(MOUSEEVENTF_HWHEEL, unchecked((uint)(dx * 120)));
                         break;
+                    }
+
+                    case "switch_window":
+                    {
+                        IntPtr targetHwnd = IntPtr.Zero;
+                        string hStr = GetString(req, "handle", "");
+                        long hLong;
+                        if (!string.IsNullOrEmpty(hStr) && long.TryParse(hStr, out hLong) && hLong != 0)
+                        {
+                            targetHwnd = new IntPtr(hLong);
+                        }
+                        else
+                        {
+                            int wid = GetInt(req, "winId", 0);
+                            if (wid > 0 && _lastWindowMap.ContainsKey(wid))
+                            {
+                                targetHwnd = _lastWindowMap[wid];
+                            }
+                        }
+                        if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd))
+                        {
+                            sw.Stop();
+                            return new Dictionary<string, object>
+                            {
+                                { "ok", false },
+                                { "error", "window_not_found" },
+                                { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
+                            };
+                        }
+                        bool switched = ActivateExistingWindow(targetHwnd);
+                        sw.Stop();
+                        var titleSb = new StringBuilder(160);
+                        GetWindowText(targetHwnd, titleSb, titleSb.Capacity);
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", switched },
+                            { "action", "switch_window" },
+                            { "switchedTo", Truncate(titleSb.ToString(), 80) },
+                            { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
+                        };
                     }
 
                     case "type_delta":

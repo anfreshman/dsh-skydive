@@ -29,8 +29,9 @@ Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model req
 | **Blind OSWorld-G (Pure DS)** | **83.3%** overall (**90.0%** Near50) | Set-of-Mark `#id` + crisp `1280px` default capture + progressive Crop-Zoom |
 | **ScreenSpot-Pro (4K / Tiny Icons)** | **5.7×** accuracy gain over single-shot click | `z x y <target>` resolution-adaptive 2-stage 1:1 Crop-Zoom + optional `1920px` HD |
 | **Complex Multi-Tab HTML Form Suite** | **6 / 6 (100%)**, avg `12.7` steps / `21.4s` | Live UIA control state + atomic `sel #id <option>` + verified milestone handoff |
+| **8-Task Cross-App Long-Horizon Suite (OSWorld/WAA/OfficeBench style)** | **6 / 8 (75.0%, incl. 2/3 unseen blind)**, avg `15.3` steps | Multi-window `OPEN_WINDOWS` + atomic `sw W#` switch + `Spinner` UIA + semantic click history + 2-pass reflector |
 | **Freehand Screen-Circle Mapping** | **0.15px** mean error (2560×1600 @ 150% DPI) | Dual-layer hardware-composited overlay + `WDA_EXCLUDEFROMCAPTURE` zero capture leak |
-| **Automated Test Suite** | **57 cross-platform tests** (Windows + macOS CI) | DSL, safety brake, grounding/zoom, Computer Memory, reflector, Watch & native daemons |
+| **Automated Test Suite** | **58 cross-platform tests** (Windows + macOS CI) | DSL, safety brake, grounding/zoom, window switch, Computer Memory, reflector, Watch & native daemons |
 
 ## ✨ Highlights
 
@@ -38,7 +39,7 @@ Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model req
    - **Fast Execution Path**: Calls DSH's native `ctx.llm.stream({ reasoningEffort: 'off' })` (`thinking: { type: 'disabled' }`) — zero extra API keys, minimal TTFT, and **zero impact** on your normal DSH chat reasoning configuration.
    - **Visual Completion Audit (`lib/reflector.js`)**: When a multi-step task emits `done`, an on-demand `Low-Think` (`reasoningEffort: 'low'`) visual reflector runs at most once against the latest screenshot and goal checklist — catching premature completion (e.g., forgotten fields or unclosed windows) and injecting an exact fix instruction to finish cleanly.
 2. **Pure-DS Precision Grounding + Live UIA Control State + Atomic Primitives**
-   - **Minimalist Single-Line Streaming DSL**: `c #id` (Set-of-Mark direct click), `c x y`, `z x y <target>` (resolution-adaptive 2-stage 1:1 Crop-Zoom), `sel #id <option>` (atomic native dropdown selection), `t <text>`, `k win+e`, `d x1 y1 x2 y2`, `say <status>`, `confirm <gate>`, `replan <reason>`, `next <milestone facts>`, `n +<key=val>` (persistent working memory), and `recall <query>`.
+   - **Minimalist Single-Line Streaming DSL**: `c #id` (Set-of-Mark direct click), `c x y`, `z x y <target>` (resolution-adaptive 2-stage 1:1 Crop-Zoom), `sel #id <option>` (atomic native dropdown selection), `sw W<id>` (atomic `<10ms` live-window switch from `OPEN_WINDOWS`, never launches external executables), `t <text>`, `k win+e`, `d x1 y1 x2 y2`, `say <status>`, `confirm <gate>`, `replan <reason>`, `next <milestone facts>`, `n +<key=val>` (persistent working memory), and `recall <query>`.
    - **Zero-Extra-IPC Live UIA State**: Streams live input values `val="..."` (strictly skipping `IsPassword` fields), toggle states `[ON]`/`[OFF]`, `[SELECTED]`, and `[OPEN]`, plus compact `ENV_DIFF` `ui=[...]` transitions.
    - **Strict Batch Cut-Off & Long-Horizon Planning**: Combines `BatchStatus.HELD` failure cut-off (inspired by `Steelman-Labs/dexter`), rolling `CURSOR_TRAIL`, persistent `TASK_NOTES`, and a long-horizon milestone planner (`lib/planner.js`) with live mid-flight voice revision.
 3. **Cross-App Computer Memory (`lib/memory-store.js`)**

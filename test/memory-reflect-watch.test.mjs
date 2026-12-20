@@ -156,10 +156,17 @@ test('Dual-speed low-think reflector catches premature done on multi-step plan a
     planLlmImpl: async () => '["读取历史订单号并写入记事本", "补全状态行并核对完成"]',
     reflectLlmImpl: async (req) => {
       reflectCalls.push(req)
+      if (reflectCalls.length === 1) {
+        return JSON.stringify({
+          completed: false,
+          reason: '第三行「状态：已复核」尚未出现在截图中',
+          nextFix: '输入第三行「状态：已复核」后再宣告完成',
+        })
+      }
       return JSON.stringify({
-        completed: false,
-        reason: '第三行「状态：已复核」尚未出现在截图中',
-        nextFix: '输入第三行「状态：已复核」后再宣告完成',
+        completed: true,
+        reason: '第三行「状态：已复核」已补全并核对无误',
+        nextFix: '',
       })
     },
   })
@@ -170,8 +177,8 @@ test('Dual-speed low-think reflector catches premature done on multi-step plan a
   const step2Prompt = calls[1]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
   assert.match(step2Prompt, /RECALLED_MEMORY\(1 cross-app records/)
   assert.match(step2Prompt, /8421/)
-  // Reflector 只触发 1 次（low-think），且拦截后把 REFLECT_REJECTED_DONE 注入给 Step 4！
-  assert.equal(reflectCalls.length, 1)
+  // Reflector 第 1 次（low-think）拦截并注入 REFLECT_REJECTED_DONE，修复后第 2 次终审放行！
+  assert.equal(reflectCalls.length, 2)
   assert.equal(reflectCalls[0].reasoningEffort, 'low')
   const step4Prompt = calls[3]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
   assert.match(step4Prompt, /REFLECT_REJECTED_DONE/)

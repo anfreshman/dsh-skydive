@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { StreamingActionParser, normalizeAction, parseCommandLine, unescapeTypeNewlines, formatUiaContext, extractEnvSnapshot, formatEnvDiff, formatActionShort } from '../lib/protocol.js'
+import { StreamingActionParser, normalizeAction, parseCommandLine, unescapeTypeNewlines, formatUiaContext, formatOpenWindowsContext, extractEnvSnapshot, formatEnvDiff, formatActionShort } from '../lib/protocol.js'
 import { assessActionRisk } from '../lib/safety.js'
 import { shouldDecomposeGoal, buildLongHorizonPlan, updateLongHorizonPlan, formatPlanForPrompt } from '../lib/planner.js'
 
@@ -376,4 +376,19 @@ test('Live UIA control states (val/ON/OFF/OPEN), password redaction, UI state di
   const diff = formatEnvDiff(env1, env2)
   assert.equal(diff.changed, true)
   assert.match(diff.line, /ui=\[.*ComboBox "On-Call Team": "Core-Infra" OPEN->"Platform-SRE".*CheckBox "Notify PagerDuty": OFF->ON/)
+})
+
+test('Multi-window OPEN_WINDOWS formatting and sw W<id> atomic window switch DSL', () => {
+  assert.deepEqual(parseCommandLine('sw W2'), { a: 'switch_window', winId: 2 })
+  assert.deepEqual(parseCommandLine('sw 3'), { a: 'switch_window', winId: 3 })
+  assert.deepEqual(parseCommandLine('sw #1'), { a: 'switch_window', winId: 1 })
+  assert.equal(formatActionShort({ a: 'switch_window', winId: 2, _winTitle: 'Inventory Dashboard' }), 'switch(W2:"Inventory Dashboard")')
+  assert.equal(formatActionShort({ a: 'click', elId: 12, x: 350, y: 591, _targetName: 'Save Record' }), 'click(#12 "Save Record"@350,591)')
+
+  const line = formatOpenWindowsContext([
+    { id: 1, process: 'chrome', title: 'GitHub Repo', active: true },
+    { id: 2, process: 'chrome', title: 'Inventory Dashboard', active: false, minimized: true },
+  ])
+  assert.match(line, /OPEN_WINDOWS: \[W1\*\] chrome "GitHub Repo" \| \[W2\]\[MIN\] chrome "Inventory Dashboard"/)
+  assert.equal(assessActionRisk({ a: 'switch_window', winId: 2 }, {}).safe, true)
 })

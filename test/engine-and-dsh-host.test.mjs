@@ -805,6 +805,7 @@ test('Live Windows native daemon smoke test (compile + ping + capture)', { skip:
     assert.ok(cap.virtualDesktop && cap.virtualDesktop.count >= 1 && cap.virtualDesktop.index >= 1)
     assert.ok(cap.bytes > 1000)
     assert.ok(cap.width <= 1280)
+    assert.ok(Array.isArray(cap.openWindows))
   } finally {
     await bridge.dispose()
   }
