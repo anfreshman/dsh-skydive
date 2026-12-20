@@ -1456,23 +1456,67 @@ namespace SkydiveNative
                         var localDialogs = new List<string>();
                         var hwnds = ResolveUiaTargetWindows(targetHwnd);
 
-                        // 1. 优先扫描独立弹出窗口（如 Win32/Qt/Electron 模态对话框）
+                        Action publishUiaSnapshot = () =>
+                        {
+                            var snapEls = new List<Dictionary<string, object>>(localEls.Count);
+                            for (int k = 0; k < localEls.Count; k++)
+                            {
+                                snapEls.Add(new Dictionary<string, object>(localEls[k]));
+                            }
+                            snapEls.Sort((a, b) =>
+                            {
+                                int pa = GetInt(a, "_prio", 2);
+                                int pb = GetInt(b, "_prio", 2);
+                                if (pa != pb) return pa.CompareTo(pb);
+                                int ya = GetInt(a, "y", 0);
+                                int yb = GetInt(b, "y", 0);
+                                if (Math.Abs(ya - yb) > 18) return ya.CompareTo(yb);
+                                return GetInt(a, "x", 0).CompareTo(GetInt(b, "x", 0));
+                            });
+                            if (snapEls.Count > uiaMaxNodes) snapEls.RemoveRange(uiaMaxNodes, snapEls.Count - uiaMaxNodes);
+                            for (int k = 0; k < snapEls.Count; k++)
+                            {
+                                snapEls[k].Remove("_prio");
+                                snapEls[k]["id"] = k + 1;
+                            }
+                            lock (uiaLock)
+                            {
+                                elements.Clear();
+                                elements.AddRange(snapEls);
+                                dialogTexts.Clear();
+                                dialogTexts.AddRange(localDialogs);
+                            }
+                        };
+
+                        // 1. 优先扫描独立弹出窗口（如 Win32/Qt/Electron 模态对话框；避免对含 Shell 树的大型文件对话框阻塞 FindAll）
                         for (int i = 0; i < hwnds.Count; i++)
                         {
                             if (swUia.ElapsedMilliseconds >= uiaBudgetMs) break;
                             if (hwnds[i] == targetHwnd) continue;
                             try
                             {
+                                var clsSb = new StringBuilder(64);
+                                GetClassName(hwnds[i], clsSb, clsSb.Capacity);
+                                bool isCommonDialog = string.Equals(clsSb.ToString(), "#32770", StringComparison.Ordinal);
+                                RECT popRect;
+                                bool isTinyPopup = false;
+                                if (!isCommonDialog && GetWindowRect(hwnds[i], out popRect))
+                                {
+                                    double pArea = Math.Max(0, (double)(popRect.right - popRect.left) * Math.Max(0, popRect.bottom - popRect.top));
+                                    double mArea = Math.Max(1.0, (double)targetBounds.Width * targetBounds.Height);
+                                    isTinyPopup = (pArea > 0 && pArea <= mArea * 0.22);
+                                }
                                 var rootEl = AutomationElement.FromHandle(hwnds[i]);
                                 if (rootEl != null)
                                 {
-                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, true, true);
+                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, true, isTinyPopup);
                                 }
                             }
                             catch { }
                         }
+                        if (localEls.Count > 0 || localDialogs.Count > 0) publishUiaSnapshot();
 
-                        // 2. 聚焦子树种子扫描（直击深层 Electron/DOM 模态弹窗内的「确定/取消/关闭」，不惧 15 层包装树）
+                        // 2. 聚焦子树种子扫描（直击深层 Electron/DOM 模态弹窗及文件对话框内的输入框与按钮）
                         if (focusedEl != null && swUia.ElapsedMilliseconds < uiaBudgetMs)
                         {
                             try
@@ -1489,58 +1533,39 @@ namespace SkydiveNative
                                 }
                                 if (seed != null && seed != AutomationElement.RootElement)
                                 {
-                                    CollectUiaCachedBfs(seed, targetBounds, localEls, localDialogs, Math.Min(16, uiaMaxNodes), swUia, Math.Min(uiaBudgetMs, (int)swUia.ElapsedMilliseconds + 22), false, true);
+                                    CollectUiaCachedBfs(seed, targetBounds, localEls, localDialogs, Math.Min(20, uiaMaxNodes), swUia, Math.Min(uiaBudgetMs, (int)swUia.ElapsedMilliseconds + 26), false, true);
                                 }
                             }
                             catch { }
                         }
+                        if (localEls.Count > 0 || localDialogs.Count > 0) publishUiaSnapshot();
 
-                        // 3. 扫描前台主窗口：小窗口（如 QQ 登录框/独立弹窗）用 FindAll 一网打尽；全屏重型窗口（Chrome/Electron 主窗）用预算可控的 Cached-Children BFS
+                        // 3. 扫描前台主窗口：仅极小独立弹窗（<=22% 屏幕且非 #32770 文件对话框）走 FindAll，其余统一走预算严格可控的 Cached-Children BFS
                         if (swUia.ElapsedMilliseconds < uiaBudgetMs)
                         {
-                            bool isSmallWindow = false;
+                            bool isTinyNonFileWindow = false;
+                            var fgClsSb = new StringBuilder(64);
+                            GetClassName(targetHwnd, fgClsSb, fgClsSb.Capacity);
+                            bool fgIsCommonDialog = string.Equals(fgClsSb.ToString(), "#32770", StringComparison.Ordinal);
                             RECT fgRect;
-                            if (GetWindowRect(targetHwnd, out fgRect))
+                            if (!fgIsCommonDialog && GetWindowRect(targetHwnd, out fgRect))
                             {
                                 double winArea = Math.Max(0, (double)(fgRect.right - fgRect.left) * Math.Max(0, fgRect.bottom - fgRect.top));
                                 double monArea = Math.Max(1.0, (double)targetBounds.Width * targetBounds.Height);
-                                isSmallWindow = (winArea > 0 && winArea <= monArea * 0.45);
+                                isTinyNonFileWindow = (winArea > 0 && winArea <= monArea * 0.22);
                             }
                             try
                             {
                                 var rootEl = AutomationElement.FromHandle(targetHwnd);
                                 if (rootEl != null)
                                 {
-                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, false, isSmallWindow);
+                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, fgIsCommonDialog, isTinyNonFileWindow);
                                 }
                             }
                             catch { }
                         }
 
-                        // 按模态优先级 + 从上到下/从左到右排序并赋予稳定 #id
-                        localEls.Sort((a, b) =>
-                        {
-                            int pa = GetInt(a, "_prio", 2);
-                            int pb = GetInt(b, "_prio", 2);
-                            if (pa != pb) return pa.CompareTo(pb);
-                            int ya = GetInt(a, "y", 0);
-                            int yb = GetInt(b, "y", 0);
-                            if (Math.Abs(ya - yb) > 18) return ya.CompareTo(yb);
-                            return GetInt(a, "x", 0).CompareTo(GetInt(b, "x", 0));
-                        });
-                        if (localEls.Count > uiaMaxNodes) localEls.RemoveRange(uiaMaxNodes, localEls.Count - uiaMaxNodes);
-                        for (int i = 0; i < localEls.Count; i++)
-                        {
-                            localEls[i].Remove("_prio");
-                            localEls[i]["id"] = i + 1;
-                        }
-                        lock (uiaLock)
-                        {
-                            elements.Clear();
-                            elements.AddRange(localEls);
-                            dialogTexts.Clear();
-                            dialogTexts.AddRange(localDialogs);
-                        }
+                        publishUiaSnapshot();
                     }
                     swUia.Stop();
                     uiaMs = Math.Round(swUia.Elapsed.TotalMilliseconds, 1);
@@ -1784,10 +1809,13 @@ namespace SkydiveNative
                         if (containerVisible && queue.Count < 140)
                         {
                             var ct = info.ControlType;
+                            bool isHeavyList = (ct == ControlType.DataGrid || ct == ControlType.Tree);
                             if (ct == ControlType.Pane || ct == ControlType.Group || ct == ControlType.Window ||
                                 ct == ControlType.Custom || ct == ControlType.ToolBar || ct == ControlType.Tab ||
-                                ct == ControlType.List || ct == ControlType.Menu || ct == ControlType.MenuBar ||
-                                ct == ControlType.Document || ct == ControlType.DataGrid || ct == ControlType.Tree)
+                                ct == ControlType.Menu || ct == ControlType.MenuBar ||
+                                ct == ControlType.Document ||
+                                (ct == ControlType.List && output.Count < 18) ||
+                                (isHeavyList && output.Count < 10))
                             {
                                 queue.Enqueue(child);
                             }
@@ -1988,7 +2016,7 @@ namespace SkydiveNative
                         curHash = ComputeDHash(small);
                     }
                     int diff = _hasLastDHash ? HammingDistance(_lastDHash, curHash) : 0;
-                    if (diff >= 8)
+                    if (diff >= 14)
                     {
                         return new Dictionary<string, object>
                         {

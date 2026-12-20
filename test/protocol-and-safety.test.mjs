@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { StreamingActionParser, normalizeAction, parseCommandLine, formatUiaContext, extractEnvSnapshot, formatEnvDiff, formatActionShort } from '../lib/protocol.js'
+import { StreamingActionParser, normalizeAction, parseCommandLine, unescapeTypeNewlines, formatUiaContext, extractEnvSnapshot, formatEnvDiff, formatActionShort } from '../lib/protocol.js'
 import { assessActionRisk } from '../lib/safety.js'
 import { shouldDecomposeGoal, buildLongHorizonPlan, updateLongHorizonPlan, formatPlanForPrompt } from '../lib/planner.js'
 
@@ -288,4 +288,45 @@ test('Inline say and model-initiated confirm DSL commands parse and format clean
   assert.equal(parseCommandLine('confirm'), null)
   assert.equal(parseCommandLine('f explorer'), null)
   assert.equal(parseCommandLine('focus 微信'), null)
+})
+
+test('unescapeTypeNewlines preserves Windows paths containing \\n segments while expanding real multi-line text', () => {
+  assert.equal(
+    unescapeTypeNewlines('D:\\work\\project_alpha\\notes.txt'),
+    'D:\\work\\project_alpha\\notes.txt',
+  )
+  assert.equal(
+    unescapeTypeNewlines('C:\\new_folder\\name.csv'),
+    'C:\\new_folder\\name.csv',
+  )
+  assert.equal(
+    unescapeTypeNewlines('\\\\fileserver\\notes\\report.txt'),
+    '\\\\fileserver\\notes\\report.txt',
+  )
+  assert.equal(
+    unescapeTypeNewlines('第一行\\n第二行\\n第三行'),
+    '第一行\n第二行\n第三行',
+  )
+  assert.equal(
+    unescapeTypeNewlines('路径 D:\\dir\\notes.txt\\n第二行'),
+    '路径 D:\\dir\\notes.txt\n第二行',
+  )
+
+  const parsed = parseCommandLine('te D:\\work\\project_alpha\\notes.txt')
+  assert.deepEqual(parsed, { a: 'type', t: 'D:\\work\\project_alpha\\notes.txt', enter: true })
+
+  // Streaming parser must NOT emit partial drive-letter deltas for Windows file paths
+  const deltas = []
+  const acts = []
+  const sp = new StreamingActionParser({
+    onTypeDelta: (d) => deltas.push(d),
+    onAction: (a) => acts.push(a),
+    canStreamType: () => true,
+  })
+  sp.push('t D:')
+  sp.push('\\work\\notes.txt\n')
+  sp.flush()
+  assert.equal(deltas.length, 0)
+  assert.equal(acts.length, 1)
+  assert.equal(acts[0].t, 'D:\\work\\notes.txt')
 })

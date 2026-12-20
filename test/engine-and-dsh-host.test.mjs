@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import vm from 'node:vm'
 
 import { apply, inject, name } from '../lib/index.js'
-import { SkydiveEngine } from '../lib/engine.js'
+import { SkydiveEngine, extractPersistableMilestoneFact, isIncompleteNextNote } from '../lib/engine.js'
 import { ensureNativeBinary, NativeBridge } from '../lib/native-bridge.js'
 
 class FakeNative extends EventEmitter {
@@ -582,6 +582,155 @@ test('Virtual desktop creation injects DESKTOP_CHANGED and blocks consecutive du
   assert.match(step2Prompt, /DESKTOP_CHANGED: Virtual desktop changed 1\/1 -> 2\/2/)
   assert.match(step2Prompt, /ACTION_ALREADY_SUCCEEDED: key\(ctrl\+win\+d\)/)
   assert.ok(snap.history.some((l) => l.kind === 'blocked_repeat_create'))
+  await engine.dispose()
+})
+
+test('Long-horizon verified next-before-actions handoff advances immediately and auto-persists substantive facts into TASK_NOTES', async () => {
+  assert.equal(extractPersistableMilestoneFact('已完成'), '')
+  assert.equal(extractPersistableMilestoneFact('ok'), '')
+  assert.equal(extractPersistableMilestoneFact('Q1_Rev=320, Q2_Rev=480'), 'Q1_Rev=320, Q2_Rev=480')
+  assert.equal(isIncompleteNextNote('第1页标题已写，副标题待补'), true)
+  assert.equal(isIncompleteNextNote('文件名不对，需重命名'), true)
+  assert.equal(isIncompleteNextNote('Q1_Rev=320, Q2_Rev=480 已读取'), false)
+
+  const fakeNative = new FakeNative([
+    { hammingDiff: 64, changedPixels: 20000, hash: 'h1', foreground: { process: 'chrome', title: 'Tab 1 - Revenue' } },
+    { hammingDiff: 22, changedPixels: 12000, hash: 'h2', foreground: { process: 'chrome', title: 'Tab 2 - Costs' } },
+    { hammingDiff: 22, changedPixels: 12000, hash: 'h3', foreground: { process: 'chrome', title: 'Tab 3 - Summary' } },
+    { hammingDiff: 18, changedPixels: 4000, hash: 'h4', foreground: { process: 'chrome', title: 'Tab 3 - Summary' } },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      // Step 1: action THEN next -> must DEFER next (unverified action)
+      [{ type: 'text-delta', text: 'c 200 100\nnext 已点击\n' }],
+      // Step 2: next on line 1 (verifying M1 + saving fact) FOLLOWED BY click for M2 -> must ADVANCE immediately & persist fact!
+      [{ type: 'text-delta', text: 'next Q1_Rev=320, Q2_Rev=480\nc 300 100\n' }],
+      // Step 3: next on line 1 for M2 -> advance to M3
+      [{ type: 'text-delta', text: 'next Q1_Cost=210, Q2_Cost=290\nc 400 300\nt 300\n' }],
+      // Step 4: final done
+      [{ type: 'text-delta', text: 'done 全部填完并保存\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, {
+    native: fakeNative,
+    planLlmImpl: async () => '["读取 Revenue 页数字", "读取 Costs 页数字", "填入 Summary 并保存"]',
+  })
+  const snap = await engine.runToCompletion('先看第一页收入，再看第二页成本，最后汇总填入第三页并保存', { maxSteps: 6 })
+  assert.equal(snap.status, 'completed')
+  assert.ok(snap.history.some((h) => h.kind === 'defer_next' && h.step === 1))
+  assert.ok(snap.taskNotes.some((n) => n.includes('Q1_Rev=320, Q2_Rev=480')))
+  assert.ok(snap.taskNotes.some((n) => n.includes('Q1_Cost=210, Q2_Cost=290')))
+  // Step 3 prompt MUST already carry persisted TASK_NOTES from Step 2!
+  const step3Prompt = host.llmCalls[2]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step3Prompt, /TASK_NOTES:.*Q1_Rev=320, Q2_Rev=480/)
+  await engine.dispose()
+})
+
+test('Small localized checkbox toggle diff and focus change never falsely trip NO_CHANGE or BLOCKED_REPEAT', async () => {
+  const fakeNative = new FakeNative([
+    {
+      hammingDiff: 64,
+      changedPixels: 50000,
+      hash: 'h1',
+      foreground: { process: 'chrome', title: 'Form', focusRole: 'ComboBox', focusName: 'Priority' },
+      elements: [{ id: 1, r: 'CheckBox', n: 'Verified by Audit', x: 200, y: 570 }],
+    },
+    // Clicking a 16x16 checkbox changes only 10 downsampled pixels in a tight box [190,562,210,580] and shifts focus
+    {
+      hammingDiff: 0,
+      changedPixels: 10,
+      diffBox: [190, 562, 210, 580],
+      hash: 'h1',
+      foreground: { process: 'chrome', title: 'Form', focusRole: 'CheckBox', focusName: 'Verified by Audit' },
+      elements: [{ id: 1, r: 'CheckBox', n: 'Verified by Audit', x: 200, y: 570 }],
+    },
+    {
+      hammingDiff: 0,
+      changedPixels: 0,
+      hash: 'h1',
+      foreground: { process: 'chrome', title: 'Form', focusRole: 'CheckBox', focusName: 'Verified by Audit' },
+      elements: [],
+    },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c #1\n' }],
+      [{ type: 'text-delta', text: 'done 勾选完成\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('勾选审核复选框', { maxSteps: 4 })
+  assert.equal(snap.status, 'completed')
+  const step2Prompt = host.llmCalls[1]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step2Prompt, /diff=CHANGED\(px=10,box=\[190,562,210,580\]\)/)
+  assert.doesNotMatch(step2Prompt, /NO_CHANGE/)
+  await engine.dispose()
+})
+
+test('zoom_click and user-approved clicks omit stale captureTs guard while UIA(0) warns against hallucinating #1', async () => {
+  const fakeNative = new FakeNative([
+    {
+      captureTs: Date.now() - 10_000, // deliberately old captureTs
+      frameGen: 7,
+      hammingDiff: 64,
+      changedPixels: 20000,
+      hash: 'h1',
+      foreground: { process: 'chrome', title: 'Save As' },
+      elements: [],
+    },
+    {
+      captureTs: Date.now() - 10_000,
+      frameGen: 8,
+      hammingDiff: 12,
+      changedPixels: 5000,
+      hash: 'h2',
+      foreground: { process: 'chrome', title: 'Save As' },
+      elements: [],
+    },
+    {
+      captureTs: Date.now(),
+      frameGen: 9,
+      hammingDiff: 12,
+      changedPixels: 5000,
+      hash: 'h3',
+      foreground: { process: 'chrome', title: 'Save As' },
+      elements: [],
+    },
+  ])
+  fakeNative.crop = async () => ({
+    ok: true,
+    cropRect: { x: 100, y: 100, width: 512, height: 512 },
+    monitor: { left: 0, top: 0, width: 1920, height: 1080 },
+    jpegBase64: Buffer.from('fake-crop').toString('base64'),
+  })
+
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      // Step 1: hallucinate c #1 on UIA(0) -> triggers UNKNOWN_EL_ID recoveryNotice
+      [{ type: 'text-delta', text: 'c #1\n' }],
+      // Step 2: use zoom_click -> calls crop + LLM refine + click WITHOUT stale captureTs
+      [{ type: 'text-delta', text: 'z 200 300 Save button\n' }],
+      // Refinement LLM call for stage 1
+      [{ type: 'text-delta', text: 'c 500 500\n' }],
+      // Refinement LLM call for stage 2
+      [{ type: 'text-delta', text: 'c 500 500\n' }],
+      // Step 3: done
+      [{ type: 'text-delta', text: 'done 保存完成\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('点击保存按钮', { maxSteps: 4, safetyBrake: false })
+  assert.equal(snap.status, 'completed')
+  const step1Prompt = host.llmCalls[0]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step1Prompt, /UIA\(0 — NO #id badges/)
+  const step2Prompt = host.llmCalls[1]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step2Prompt, /UNKNOWN_EL_ID/)
+  const clickAct = fakeNative.actions.find((a) => a.action === 'click')
+  assert.ok(clickAct, 'zoom_click must dispatch native click')
+  assert.equal(clickAct.captureTs, undefined, 'zoom_click must NOT pass stale pre-refinement captureTs')
   await engine.dispose()
 })
 
