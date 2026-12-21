@@ -575,16 +575,18 @@ private func collectAccessibilityContext(
                     if mappedRole == "Edit" || mappedRole == "ComboBox" {
                         let v = truncateStr(axString(cur.el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines), 60)
                         if !v.isEmpty { item["val"] = v }
-                    } else if mappedRole == "CheckBox" || mappedRole == "RadioButton" {
+                    } else if mappedRole == "CheckBox" || mappedRole == "RadioButton" || mappedRole == "MenuItem" {
                         if let num = axCopyAttr(cur.el, kAXValueAttribute) as? NSNumber {
-                            item["on"] = (num.intValue != 0)
+                            item["checked"] = (num.intValue != 0) ? "ON" : "OFF"
+                        } else if mappedRole == "MenuItem", let mark = axString(cur.el, kAXMenuItemMarkCharAttribute) as String?, !mark.isEmpty {
+                            item["checked"] = "ON"
                         }
                     }
                     if let sel = axCopyAttr(cur.el, kAXSelectedAttribute) as? NSNumber, sel.boolValue {
                         item["sel"] = true
                     }
                     if let exp = axCopyAttr(cur.el, kAXExpandedAttribute) as? NSNumber, exp.boolValue {
-                        item["exp"] = true
+                        item["expanded"] = true
                     }
                 }
                 if !name.isEmpty || mappedRole == "Edit" || mappedRole == "ComboBox" || mappedRole == "CheckBox" {
@@ -604,6 +606,7 @@ private func collectAccessibilityContext(
         [
             "title": fgTitle,
             "process": fgProcess,
+            "pid": Int(pid),
             "focusName": focusName,
             "focusRole": focusRole,
             "focusText": focusText,
@@ -1241,6 +1244,13 @@ private func handleAction(_ req: [String: Any]) -> [String: Any] {
         sendUnicodeText(txt, pressEnter: pressEnter)
     case "key":
         let combo = getString(req, "combo")
+        let expectedFgPid = Int32(getInt(req, "expectedFgPid", 0))
+        if expectedFgPid > 0 {
+            let curPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            if curPid != expectedFgPid {
+                return ["ok": false, "error": "fg_window_changed", "expectedFgPid": Int(expectedFgPid), "actualFgPid": Int(curPid)]
+            }
+        }
         if !combo.isEmpty { sendKeyCombo(combo) }
     case "switch_window":
         let wid = getInt(req, "winId", 0)

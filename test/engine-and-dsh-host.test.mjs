@@ -790,6 +790,121 @@ test('Engine resolves sel #id dropdown action to UIA coordinates and falls back 
   await engine.dispose()
 })
 
+test('Window-close foreground guard, BLOCKED_REPEAT_CLOSE, and dialog hotkey settle wait', async () => {
+  const fakeNative = new FakeNative([
+    {
+      hammingDiff: 0,
+      changedPixels: 0,
+      hash: 'w1',
+      hasZoom: false,
+      foreground: { process: 'EXCEL', title: 'Book1.xlsx - Excel', pid: 4242, handle: '90001' },
+      elements: [],
+    },
+    {
+      hammingDiff: 20,
+      changedPixels: 4000,
+      hash: 'w2',
+      hasZoom: true,
+      foreground: { process: 'EXCEL', title: 'Book1.xlsx - Excel', pid: 4242, handle: '90001' },
+      elements: [],
+    },
+    {
+      hammingDiff: 28,
+      changedPixels: 9000,
+      hash: 'w3',
+      hasZoom: false,
+      foreground: { process: 'OtherApp', title: 'Workspace', pid: 8888, handle: '90002' },
+      elements: [],
+    },
+    {
+      hammingDiff: 0,
+      changedPixels: 0,
+      hash: 'w3',
+      hasZoom: false,
+      foreground: { process: 'OtherApp', title: 'Workspace', pid: 8888, handle: '90002' },
+      elements: [],
+    },
+  ])
+
+  const origAct = fakeNative.act.bind(fakeNative)
+  let altF4Calls = 0
+  fakeNative.act = async (payload) => {
+    if (payload.action === 'key' && String(payload.combo || '').toLowerCase() === 'alt+f4') {
+      altF4Calls++
+      fakeNative.actions.push(payload)
+      if (altF4Calls === 1) return { ok: true }
+      return { ok: false, error: 'fg_window_changed' }
+    }
+    return origAct(payload)
+  }
+
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      // Step 1: ctrl+g followed by type in same batch -> must insert smart wait between them!
+      [{ type: 'text-delta', text: 'k ctrl+g\nte B5\n' }],
+      // Step 2: two alt+f4 in same batch -> 1st carries expectedFgPid/Handle, 2nd is BLOCKED_REPEAT_CLOSE
+      [{ type: 'text-delta', text: 'k alt+f4\nk alt+f4\n' }],
+      // Step 3: foreground changed to OtherApp -> consecutive alt+f4 is also BLOCKED_REPEAT_CLOSE
+      [{ type: 'text-delta', text: 'k alt+f4\n' }],
+      [{ type: 'text-delta', text: 'done finished safely\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('编辑单元格后安全退出', { maxSteps: 5 })
+  assert.equal(snap.status, 'completed')
+
+  // Verify smart settle wait inserted between ctrl+g and type("B5")
+  const idxCtrlG = fakeNative.actions.findIndex((a) => a.action === 'key' && a.combo === 'ctrl+g')
+  const idxTypeB5 = fakeNative.actions.findIndex((a) => a.action === 'type' && a.text === 'B5')
+  assert.ok(idxCtrlG >= 0 && idxTypeB5 > idxCtrlG)
+  const midWait = fakeNative.actions.slice(idxCtrlG + 1, idxTypeB5).find((a) => a.action === 'wait' && a.smart === true)
+  assert.ok(midWait, 'expected smart dialog-settle wait between ctrl+g and type')
+
+  // Verify alt+f4 was only dispatched ONCE (with expectedFgPid/Handle) and repeat closes were blocked!
+  assert.equal(altF4Calls, 1)
+  const sentAltF4 = fakeNative.actions.find((a) => a.action === 'key' && a.combo === 'alt+f4')
+  assert.equal(sentAltF4.expectedFgPid, 4242)
+  assert.equal(sentAltF4.expectedFgHandle, '90001')
+  const repeatCloseLogs = snap.history.filter((h) => h.kind === 'blocked_repeat_close')
+  assert.ok(repeatCloseLogs.length >= 2, `expected >=2 blocked_repeat_close logs, got ${repeatCloseLogs.length}`)
+  await engine.dispose()
+})
+
+test('zoom_click repeat failures are tracked and blocked after one retry', async () => {
+  const fakeNative = new FakeNative([
+    { hammingDiff: 0, changedPixels: 0, hash: 'z1', foreground: { process: 'chrome', title: 'Settings' }, elements: [] },
+    { hammingDiff: 0, changedPixels: 0, hash: 'z1', foreground: { process: 'chrome', title: 'Settings' }, elements: [] },
+    { hammingDiff: 0, changedPixels: 0, hash: 'z1', foreground: { process: 'chrome', title: 'Settings' }, elements: [] },
+    { hammingDiff: 0, changedPixels: 0, hash: 'z1', foreground: { process: 'chrome', title: 'Settings' }, elements: [] },
+    { hammingDiff: 0, changedPixels: 0, hash: 'z1', foreground: { process: 'chrome', title: 'Settings' }, elements: [] },
+  ])
+  fakeNative.crop = async () => ({ ok: true, jpegBase64: Buffer.from('x').toString('base64'), width: 512, height: 512, outWidth: 512, outHeight: 512, cropLeft: 300, cropTop: 300, monitorW: 1920, monitorH: 1080 })
+
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c 648 736\n' }],
+      [{ type: 'text-delta', text: 'c 648 736\n' }],
+      // 1st zoom_click allowed as refinement retry
+      [{ type: 'text-delta', text: 'z 648 736 more settings\n' }],
+      // 2nd zoom_click at same unchanged point MUST be blocked!
+      [{ type: 'text-delta', text: 'z 648 736 more settings\n' }],
+      [{ type: 'text-delta', text: 'done stopped retrying\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, {
+    native: fakeNative,
+    grounderImpl: async () => 'c 500 500',
+  })
+  const snap = await engine.runToCompletion('点击无响应设置项后退出循环', { maxSteps: 6, maxStuckSteps: 8 })
+  const blocked = snap.history.filter((h) => h.kind === 'blocked_repeat')
+  assert.ok(blocked.length >= 1, 'expected 2nd zoom_click at unchanged coord to be blocked by BLOCKED_REPEAT')
+  const zoomLogs = snap.history.filter((h) => h.kind === 'crop_zoom_click')
+  assert.equal(zoomLogs.length, 1, 'only 1 zoom_click retry should execute before blocking')
+  await engine.dispose()
+})
+
 test('Live Windows native daemon smoke test (compile + ping + capture)', { skip: process.platform !== 'win32' }, async () => {
   const b = ensureNativeBinary()
   assert.match(b.exePath, /SkydiveNative(-[a-f0-9]+)?\.exe$/)
@@ -806,6 +921,7 @@ test('Live Windows native daemon smoke test (compile + ping + capture)', { skip:
     assert.ok(cap.bytes > 1000)
     assert.ok(cap.width <= 1280)
     assert.ok(Array.isArray(cap.openWindows))
+    assert.ok(cap.foreground && typeof cap.foreground.pid === 'number' && typeof cap.foreground.handle === 'string')
   } finally {
     await bridge.dispose()
   }

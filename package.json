@@ -15,6 +15,7 @@
   },
   "files": [
     "assets",
+    "bench",
     "bin",
     "lib",
     "native/SkydiveNative.cs",
