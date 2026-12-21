@@ -29,9 +29,10 @@ Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model req
 | **Blind OSWorld-G (Pure DS)** | **83.3%** overall (**90.0%** Near50) | Set-of-Mark `#id` + crisp `1280px` default capture + progressive Crop-Zoom |
 | **ScreenSpot-Pro (4K / Tiny Icons)** | **5.7×** accuracy gain over single-shot click | `z x y <target>` resolution-adaptive 2-stage 1:1 Crop-Zoom + optional `1920px` HD |
 | **Complex Multi-Tab HTML Form Suite** | **6 / 6 (100%)**, avg `12.7` steps / `21.4s` | Live UIA control state + atomic `sel #id <option>` + verified milestone handoff |
-| **8-Task Cross-App Long-Horizon Suite (OSWorld/WAA/OfficeBench style)** | **6 / 8 (75.0%, incl. 2/3 unseen blind)**, avg `15.3` steps | Multi-window `OPEN_WINDOWS` + atomic `sw W#` switch + `Spinner` UIA + semantic click history + 2-pass reflector |
+| **Official WindowsAgentArena (WAA-Local-15)** | **6 / 15 (40.0%)** (`+13.3pp` vs `26.7%` baseline; `-27%` latency to `22.9s`) | Dialog-hotkey adaptive settle + `MenuItem`/`Button` toggle/expand UIA states + official `bench/waa_skydive_agent.py` adapter |
+| **50-Task Multi-App Long-Horizon (`LH-Complex-50`)** | **Unseen Blind Holdout-20: 14 / 20 (70.0%, avg `11.4` steps / `20.2s`)**<br>**Dev-30: 19/30 → 28/30 (93.3%)**, combined **42 / 50 (84.0%)** | UIA `Table`/`DataItem` descent + semantic-progress click guard + foreground window-close guard + `OPEN_WINDOWS`/`sw W#` + 2-pass reflector |
 | **Freehand Screen-Circle Mapping** | **0.15px** mean error (2560×1600 @ 150% DPI) | Dual-layer hardware-composited overlay + `WDA_EXCLUDEFROMCAPTURE` zero capture leak |
-| **Automated Test Suite** | **58 cross-platform tests** (Windows + macOS CI) | DSL, safety brake, grounding/zoom, window switch, Computer Memory, reflector, Watch & native daemons |
+| **Automated Test Suite** | **62 cross-platform tests** (Windows + macOS CI) | DSL, safety brake, foreground close guard, grounding/zoom, window switch, WAA adapter, Computer Memory, reflector, Watch & native daemons |
 
 ## ✨ Highlights
 
@@ -74,7 +75,7 @@ Or in **DeepSeek Harness Desktop**: open **Plugins → Add Plugin**, paste `gith
 git clone https://github.com/anfreshman/dsh-skydive.git
 cd dsh-skydive
 
-# 1. Run full test suite (54 unit + integration + memory/reflector/watch/overlay tests)
+# 1. Run full test suite (62 cross-platform unit + integration + WAA adapter + memory/reflector/watch/overlay tests)
 npm test
 
 # 2. Benchmark local screen capture + parallel UIA latency
@@ -123,6 +124,7 @@ DSH Client (20ms Soft-VAD + Voice UI) ──POST /skydive/*──▶ DSH Host Pl
                                                              ├── lib/safety.js       (<1ms local high-risk safety brake + fail-closed gate)
                                                              ├── lib/http.js         (/skydive/* REST + SSE + memory/watch + pet assets)
                                                              ├── lib/tools.js        (4 native DSH tools)
+                                                             ├── bench/waa_skydive_agent.py (official WindowsAgentArena / OSWorld mm_agents Python adapter)
                                                              └── lib/native-bridge.js ◀──NDJSON──▶ OS Native Bridge (Windows: SkydiveNative.cs / macOS: SkydiveNativeMac.swift)
                                                                                                      ├── Parallel capture + diff/fastHash + live accessibility tree (UIA / AXUIElement)
                                                                                                      ├── Atomic dropdown + SKYD-tagged input injection (SendInput / CGEvent) + preempt tap

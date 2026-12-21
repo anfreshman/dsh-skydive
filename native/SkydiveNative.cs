@@ -1961,7 +1961,7 @@ namespace SkydiveNative
             queue.Enqueue(root);
             int expanded = 0;
 
-            while (queue.Count > 0 && output.Count < maxNodes && expanded < 70)
+            while (queue.Count > 0 && output.Count < maxNodes && expanded < 95)
             {
                 if (sw.ElapsedMilliseconds >= budgetMs) break;
                 var cur = queue.Dequeue();
@@ -1979,7 +1979,7 @@ namespace SkydiveNative
                 try { children = cachedNode.CachedChildren; } catch { continue; }
                 if (children == null) continue;
 
-                int limit = Math.Min(children.Count, 50);
+                int limit = Math.Min(children.Count, 120);
                 for (int i = 0; i < limit && output.Count < maxNodes; i++)
                 {
                     if (sw.ElapsedMilliseconds >= budgetMs) break;
@@ -1995,16 +1995,16 @@ namespace SkydiveNative
                             cRect.Width >= 10 && cRect.Height >= 10 &&
                             cRect.Right >= monitorBounds.Left && cRect.Left <= monitorBounds.Right &&
                             cRect.Bottom >= monitorBounds.Top && cRect.Top <= monitorBounds.Bottom;
-                        if (containerVisible && queue.Count < 140)
+                        if (containerVisible && queue.Count < 180)
                         {
                             var ct = info.ControlType;
                             bool isHeavyList = (ct == ControlType.DataGrid || ct == ControlType.Tree);
                             if (ct == ControlType.Pane || ct == ControlType.Group || ct == ControlType.Window ||
                                 ct == ControlType.Custom || ct == ControlType.ToolBar || ct == ControlType.Tab ||
                                 ct == ControlType.Menu || ct == ControlType.MenuBar ||
-                                ct == ControlType.Document ||
-                                (ct == ControlType.List && output.Count < 18) ||
-                                (isHeavyList && output.Count < 10))
+                                ct == ControlType.Document || ct == ControlType.Table || ct == ControlType.DataItem ||
+                                (ct == ControlType.List && output.Count < 24) ||
+                                (isHeavyList && output.Count < 16))
                             {
                                 queue.Enqueue(child);
                             }

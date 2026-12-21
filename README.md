@@ -29,9 +29,10 @@
 | **Blind OSWorld-G（纯 DS 定位）** | **83.3%**（Near50 **90.0%**） | Set-of-Mark `#id` + 默认 `1280px` 清晰截屏 + 渐进式 Crop-Zoom |
 | **ScreenSpot-Pro（4K / 小图标）** | 较单步直点提升 **5.7×** | `z x y <目标>` 分辨率自适应两段式局部 1:1 放大 + 可选 `1920px` 高清采屏 |
 | **复杂多标签 HTML 表单长程套件** | **6 / 6（100%）**，均值 `12.7` 步 / `21.4s` | 实时 UIA 控件值/开关状态注入 + 原子下拉原语 `sel #id <选项>` + 里程碑交接验证 |
-| **8 题跨应用长程复杂基准（OSWorld/WAA/OfficeBench 范式）** | **6 / 8（75.0%，含未见盲测 2/3）**，均值 `15.3` 步 | 多窗口列表 `OPEN_WINDOWS` + `sw W#` 原子切窗 + `Spinner` 数字框 UIA + 语义动作历史 + 双次自审 |
+| **官方 WindowsAgentArena（WAA-Local-15）** | **6 / 15（40.0%）**（较基线 `26.7%` 提升 `+13.3pp`，均耗 `-27%` 至 `22.9s`） | 弹窗热键自适应等待 + `MenuItem`/`Button` 勾选/展开态暴露 + 内置官方适配器 `bench/waa_skydive_agent.py` |
+| **50 题跨应用长程基准（LH-Complex-50）** | **严格未见 Blind Holdout-20：14 / 20（70.0%，均 `11.4` 步 / `20.2s`）**<br>**Dev-30：19/30 → 28/30（93.3%）**，总计 **42 / 50（84.0%）** | UIA `Table`/`DataItem` 表格穿透 + 语义进度防误拦截 + 前台防误关保护 + `OPEN_WINDOWS`/`sw W#` + 双次自审 |
 | **屏幕手绘画圈映射精度** | 均值误差 **0.15px**（2560×1600 @ 150% DPI） | 双层原生硬件合成画布 + `WDA_EXCLUDEFROMCAPTURE` 零截屏污染 |
-| **自动化回归测试** | **58 项跨平台用例**（Windows + macOS 双平台 CI） | 覆盖 DSL、安全刹车、定位缩放、多窗口切换、电脑记忆、双速自审、Watch 与原生守护进程 |
+| **自动化回归测试** | **62 项跨平台用例**（Windows + macOS 双平台 CI） | 覆盖 DSL、安全刹车、防误关前台校验、定位缩放、多窗口切换、WAA 适配器、电脑记忆、自审、Watch 与原生守护进程 |
 
 ## ✨ 核心特性
 
@@ -74,7 +75,7 @@ dsh plugin add github:anfreshman/dsh-skydive
 git clone https://github.com/anfreshman/dsh-skydive.git
 cd dsh-skydive
 
-# 1. 运行完整测试套件（54 项单测 + 集成 + 记忆/自审/Watch/亚像素覆盖层测试）
+# 1. 运行完整测试套件（62 项跨平台单测 + 集成 + WAA 适配器 + 记忆/自审/Watch/亚像素覆盖层测试）
 npm test
 
 # 2. 实测本机采屏 + 并行 UIA 耗时
@@ -123,6 +124,7 @@ DSH 前端 (20ms Soft-VAD + 语音控制) ──POST /skydive/*──▶ DSH 插
                                                           ├── lib/safety.js        (<1ms 本地高危自动刹车 + Fail-Closed 门禁)
                                                           ├── lib/http.js          (/skydive/* REST + SSE + memory/watch + 桌宠静态资源)
                                                           ├── lib/tools.js         (4 个原生 DSH 工具)
+                                                          ├── bench/waa_skydive_agent.py (官方 WindowsAgentArena / OSWorld mm_agents Python 适配器)
                                                           └── lib/native-bridge.js ◀──NDJSON──▶ OS 原生桥接层 (Windows: SkydiveNative.cs / macOS: SkydiveNativeMac.swift)
                                                                                                   ├── 并行采屏 + 差分/fastHash + 实时控件树 (UIA / AXUIElement)
                                                                                                   ├── 原子下拉选择 + 带 SKYD 指纹的键鼠注入 (SendInput / CGEvent) + 抢占钩子

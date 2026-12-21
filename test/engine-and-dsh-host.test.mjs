@@ -905,6 +905,38 @@ test('zoom_click repeat failures are tracked and blocked after one retry', async
   await engine.dispose()
 })
 
+test('Semantic UIA progress allows repeated valid clicks at same coord and OSCILLATION_WARNING fires on A-B-A-B', async () => {
+  const fakeNative = new FakeNative([
+    { hammingDiff: 0, changedPixels: 0, hash: 'u1', foreground: { process: 'chrome', title: 'Board' }, elements: [{ id: 1, r: 'Button', n: 'Open Card', x: 500, y: 300 }] },
+    { hammingDiff: 12, changedPixels: 5000, hash: 'u2', foreground: { process: 'chrome', title: 'Board' }, elements: [{ id: 2, r: 'Button', n: 'Save Card', x: 340, y: 605 }] },
+    { hammingDiff: 12, changedPixels: 5000, hash: 'u3', foreground: { process: 'chrome', title: 'Board' }, elements: [{ id: 1, r: 'Button', n: 'Open Card', x: 500, y: 300 }] },
+    { hammingDiff: 12, changedPixels: 5000, hash: 'u4', foreground: { process: 'chrome', title: 'Board' }, elements: [{ id: 2, r: 'Button', n: 'Save Card', x: 340, y: 605 }] },
+    { hammingDiff: 12, changedPixels: 5000, hash: 'u5', foreground: { process: 'chrome', title: 'Board' }, elements: [{ id: 1, r: 'Button', n: 'Open Card', x: 500, y: 300 }] },
+    { hammingDiff: 12, changedPixels: 5000, hash: 'u6', foreground: { process: 'chrome', title: 'Board' }, elements: [{ id: 2, r: 'Button', n: 'Save Card', x: 340, y: 605 }] },
+  ])
+
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c #1\n' }],
+      [{ type: 'text-delta', text: 'c #2\n' }],
+      [{ type: 'text-delta', text: 'c #1\n' }],
+      [{ type: 'text-delta', text: 'c #2\n' }],
+      [{ type: 'text-delta', text: 'c #1\n' }],
+      [{ type: 'text-delta', text: 'done broke oscillation\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('连续编辑多张卡片', { maxSteps: 6 })
+  assert.equal(snap.status, 'completed')
+  // None of the semantically-progressing clicks should have been falsely blocked!
+  assert.equal(snap.history.filter((h) => h.kind === 'blocked_repeat').length, 0)
+  // Step 5 prompt (after 4 alternating steps A->B->A->B) MUST contain OSCILLATION_WARNING!
+  const step5Prompt = host.llmCalls[4]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step5Prompt, /OSCILLATION_WARNING/)
+  await engine.dispose()
+})
+
 test('Live Windows native daemon smoke test (compile + ping + capture)', { skip: process.platform !== 'win32' }, async () => {
   const b = ensureNativeBinary()
   assert.match(b.exePath, /SkydiveNative(-[a-f0-9]+)?\.exe$/)
