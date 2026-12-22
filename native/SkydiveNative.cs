@@ -3006,14 +3006,17 @@ namespace SkydiveNative
             }
         }
 
+        private static readonly bool RecordVisible = string.Equals(Environment.GetEnvironmentVariable("SKYDIVE_RECORD_VISIBLE"), "1", StringComparison.Ordinal);
+
         internal static void ExcludeFromScreenCapture(IntPtr hwnd)
         {
-            try { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); } catch { }
+            try { SetWindowDisplayAffinity(hwnd, RecordVisible ? WDA_NONE : WDA_EXCLUDEFROMCAPTURE); } catch { }
         }
 
         internal static void SetCaptureExcluded(IntPtr hwnd, bool exclude)
         {
-            try { SetWindowDisplayAffinity(hwnd, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE); } catch { }
+            bool effectiveExclude = exclude && !RecordVisible;
+            try { SetWindowDisplayAffinity(hwnd, effectiveExclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE); } catch { }
         }
 
         internal static void SetWindowClickThrough(IntPtr hwnd, bool clickThrough)

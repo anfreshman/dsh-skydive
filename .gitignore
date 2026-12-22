@@ -1,5 +1,7 @@
 node_modules/
 native/bin/
 .skydive-data/
+__pycache__/
+*.pyc
 *.log
 .DS_Store

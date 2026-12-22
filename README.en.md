@@ -11,7 +11,7 @@ Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model req
 <p align="center">
   <img src="assets/demo/dsh-skydive-preview.gif" width="760" alt="dsh-skydive Intro Demo" />
   <br />
-  <sub><a href="assets/demo/dsh-skydive-intro.mp4">🎬 Watch / Download 720p 30fps HD Intro Video (MP4)</a></sub>
+  <sub><a href="assets/demo/dsh-skydive-intro.mp4">🎬 Watch / Download Voiced Live Demo Video (1920×1146 · 30fps · MP4, with Floating Whale-Girl Pet & Click-Ripple HUD)</a></sub>
 </p>
 
 <p align="center">
@@ -52,7 +52,7 @@ Built with **pure DeepSeek (`deepseek-flash`, zero local GPU grounding model req
 5. **Soft Barge-in Natural Voice Control + Transparent Desktop Pet + Freehand Screen Circling**
    - **20ms Local VAD + Soft Barge-in**: Runs speech capture and semantic intent routing asynchronously in the background so ambient noise or filler words (`ignore`) cause **0ms interruption**; only verified instructions (`stop / retarget / steer`) pause and redirect.
    - **Local SenseVoiceSmall + Auto Fallback + Optional External Omni Audio-In**: Integrates directly with DSH's `ctx.speechToText` (`~50ms` local INT8 ONNX `sensevoice-local` with automatic fallback) and optionally passes raw 16kHz WAV `input_audio` directly to external Qwen3-Omni / vLLM-Omni endpoints.
-   - **Transparent OS Desktop Pet + Screen Circling (`✏️ 屏幕画圈`)**: Hardware-composited, draggable anywhere across your desktop (`WS_EX_NOACTIVATE` never steals focus; `WDA_EXCLUDEFROMCAPTURE` stays invisible to AI screenshots). Circle any region on screen with your mouse to inject both the visual red ink and normalized bounding box straight into the next turn.
+   - **Transparent OS Desktop Pet + Screen Circling (`✏️ 屏幕画圈`)**: Hardware-composited, draggable anywhere across your desktop (`WS_EX_NOACTIVATE` never steals focus; `WDA_EXCLUDEFROMCAPTURE` stays invisible to AI screenshots by default — set `SKYDIVE_RECORD_VISIBLE=1` when recording screen demos with OBS/FFmpeg to include the floating pet & click ripples). Circle any region on screen with your mouse to inject both the visual red ink and normalized bounding box straight into the next turn.
 6. **`<1ms` High-Risk Auto-Brake, `SKYD` Input Fingerprinting & Privilege Awareness**
    - Dual static + model-initiated `confirm` hard confirmation gate for password fields, destructive operations, payments, and outbound chat sends (strictly fail-closed when offline).
    - Tags every synthetic input event with `0x534B5944 ("SKYD")` so low-level hooks ignore only our own inputs — human mouse takeover and `Esc` abort remain 100% responsive even over RDP, Parsec, or trackpads, alongside `<0.1ms` elevated-window (UIPI) detection.

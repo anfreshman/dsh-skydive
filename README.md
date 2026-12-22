@@ -11,7 +11,7 @@
 <p align="center">
   <img src="assets/demo/dsh-skydive-preview.gif" width="760" alt="dsh-skydive 介绍演示" />
   <br />
-  <sub><a href="assets/demo/dsh-skydive-intro.mp4">🎬 点击下载 / 播放 720p 30fps 高清介绍视频 (MP4)</a></sub>
+  <sub><a href="assets/demo/dsh-skydive-intro.mp4">🎬 点击下载 / 播放有声实操演示视频 (1920×1146 · 30fps · MP4，含大肥鱼悬浮桌宠与点击涟漪 HUD)</a></sub>
 </p>
 
 <p align="center">
@@ -52,7 +52,7 @@
 5. **Soft Barge-in 零关键字自然语音 + 透明桌面桌宠 + 屏幕手绘画圈**
    - **20ms 本地 VAD + Soft Barge-in**：录音与语义判定在后台并行，随口“嗯”/环境杂音判定为 `ignore` 时对运行中任务 **0ms 打断、零卡顿**；仅在确认有效指令（`stop / retarget / steer`）时精准接管。
    - **本地 SenseVoiceSmall 优先 + 自动回退 + 外部 Omni 直通**：直连 DSH `ctx.speechToText`（优先 ~50ms 本地 INT8 ONNX `sensevoice-local`，未下载前自动回退云端 ASR）；也支持外接 Qwen3-Omni / vLLM-Omni 原始 16kHz WAV `input_audio` 直通。
-   - **硬件合成透明桌宠 + 自由画圈标注**：可自由拖拽到桌面任意位置，`WS_EX_NOACTIVATE` 点击气泡绝不抢焦点，`WDA_EXCLUDEFROMCAPTURE` 对 AI 截屏完全隐形；点击 **`✏️ 屏幕画圈`** 可直接在任意应用上画红圈/箭头，将「视觉红圈 + 归一化坐标框」双重注入下一拍 Prompt。
+   - **硬件合成透明桌宠 + 自由画圈标注**：可自由拖拽到桌面任意位置，`WS_EX_NOACTIVATE` 点击气泡绝不抢焦点，`WDA_EXCLUDEFROMCAPTURE` 默认对 AI 截屏完全隐形（如需用 OBS / FFmpeg 录制带大肥鱼悬浮窗和点击涟漪的演示视频，可设置环境变量 `SKYDIVE_RECORD_VISIBLE=1`）；点击 **`✏️ 屏幕画圈`** 可直接在任意应用上画红圈/箭头，将「视觉红圈 + 归一化坐标框」双重注入下一拍 Prompt。
 6. **`<1ms` 高危自动刹车、硬件指纹抢占与提权感知**
    - 静态规则 + 模型主动 `confirm` 双重硬确认门禁：自动拦截密码框、不可逆删除、支付转账与聊天软件外发消息，高危审批离线严格 Fail-Closed。
    - 合成键鼠事件写入专属 `SKYD`（`0x534B5944`）指纹，低级钩子仅放行自身合成事件，即便通过 RDP / Parsec / 触控板操作，动鼠标接管与 `Esc` 急停也 100% 灵敏生效，并 `<0.1ms` 识别管理员提权窗口（UIPI）。
