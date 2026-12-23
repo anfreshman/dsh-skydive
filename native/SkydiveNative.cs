@@ -36,6 +36,12 @@ namespace SkydiveNative
         private static Rectangle _lastMonitorBounds = Rectangle.Empty;
         private static ulong _lastDHash = 0;
         private static bool _hasLastDHash = false;
+        private static IntPtr _lastCaptureFgHwnd = IntPtr.Zero;
+        private static bool _hasLastCaptureFgHash = false;
+        private static Rectangle _lastCaptureFgPhysRect = Rectangle.Empty;
+        private static Rectangle _lastCaptureFgDstRect = Rectangle.Empty;
+        private static ulong _lastCaptureFgDHash = 0;
+        private static int _lastCaptureMaxWidth = 1280;
         private static byte[] _lastGray = null;
         private static int _lastGrayW = 0;
         private static int _lastGrayH = 0;
@@ -183,6 +189,7 @@ namespace SkydiveNative
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
         [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvRect, int cbAttribute);
         private const int DWMWA_CLOAKED = 14;
         private static Dictionary<int, IntPtr> _lastWindowMap = new Dictionary<int, IntPtr>();
         private static RECT _lastFgWinRect;
@@ -1012,6 +1019,86 @@ namespace SkydiveNative
             }
         }
 
+        private static ulong ComputeRegionDHash(Bitmap source, Rectangle region)
+        {
+            if (source == null) return 0;
+            Rectangle safe = Rectangle.Intersect(new Rectangle(0, 0, source.Width, source.Height), region);
+            if (safe.Width <= 0 || safe.Height <= 0) return 0;
+            using (var small = new Bitmap(9, 8, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.DrawImage(source, new Rectangle(0, 0, 9, 8), safe, GraphicsUnit.Pixel);
+                }
+                ulong hash = 0;
+                int bit = 0;
+                for (int y = 0; y < 8; y++)
+                {
+                    for (int x = 0; x < 8; x++)
+                    {
+                        Color c1 = small.GetPixel(x, y);
+                        Color c2 = small.GetPixel(x + 1, y);
+                        int l1 = (c1.R * 299 + c1.G * 587 + c1.B * 114);
+                        int l2 = (c2.R * 299 + c2.G * 587 + c2.B * 114);
+                        if (l1 > l2) hash |= (1UL << bit);
+                        bit++;
+                    }
+                }
+                return hash;
+            }
+        }
+
+        private static Rectangle GetVisibleWindowRect(IntPtr hWnd)
+        {
+            RECT r;
+            const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+            int hr = DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out r, Marshal.SizeOf(typeof(RECT)));
+            if (hr != 0)
+            {
+                if (!GetWindowRect(hWnd, out r)) return Rectangle.Empty;
+            }
+            return Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom);
+        }
+
+        private static bool RectsClose(Rectangle a, Rectangle b, int tolerance)
+        {
+            return Math.Abs(a.Left - b.Left) <= tolerance &&
+                   Math.Abs(a.Top - b.Top) <= tolerance &&
+                   Math.Abs(a.Right - b.Right) <= tolerance &&
+                   Math.Abs(a.Bottom - b.Bottom) <= tolerance;
+        }
+
+        // Record a 64-bit dHash of ONLY the foreground window region (before overlays are drawn).
+        // The post-response stale check compares this scoped signature so background animations
+        // cannot falsely reject an action after a slow first response.
+        private static void RememberCaptureForegroundSignature(Rectangle monitorBounds, Bitmap resized, IntPtr fgHwnd, int maxWidth)
+        {
+            _hasLastCaptureFgHash = false;
+            _lastCaptureFgHwnd = IntPtr.Zero;
+            _lastCaptureFgPhysRect = Rectangle.Empty;
+            _lastCaptureFgDstRect = Rectangle.Empty;
+            _lastCaptureFgDHash = 0;
+            _lastCaptureMaxWidth = maxWidth;
+            if (fgHwnd == IntPtr.Zero || resized == null) return;
+            Rectangle raw = GetVisibleWindowRect(fgHwnd);
+            Rectangle phys = Rectangle.Intersect(monitorBounds, raw);
+            if (phys.Width < 40 || phys.Height < 40) return;
+            double sx = (double)resized.Width / Math.Max(1, monitorBounds.Width);
+            double sy = (double)resized.Height / Math.Max(1, monitorBounds.Height);
+            int rx = (int)Math.Floor((phys.Left - monitorBounds.Left) * sx);
+            int ry = (int)Math.Floor((phys.Top - monitorBounds.Top) * sy);
+            int rw = (int)Math.Ceiling(phys.Width * sx);
+            int rh = (int)Math.Ceiling(phys.Height * sy);
+            Rectangle dst = Rectangle.Intersect(new Rectangle(0, 0, resized.Width, resized.Height), new Rectangle(rx, ry, rw, rh));
+            if (dst.Width < 8 || dst.Height < 8) return;
+            _lastCaptureFgHwnd = fgHwnd;
+            _lastCaptureFgPhysRect = phys;
+            _lastCaptureFgDstRect = dst;
+            _lastCaptureFgDHash = ComputeRegionDHash(resized, dst);
+            _hasLastCaptureFgHash = true;
+        }
+
         private static int HammingDistance(ulong a, ulong b)
         {
             ulong v = a ^ b;
@@ -1710,6 +1797,7 @@ namespace SkydiveNative
                 outH = resized.Height;
                 dhash = ComputeDHash(resized);
                 ComputePixelDiff(resized, out changedPixels, out diffBox);
+                RememberCaptureForegroundSignature(bounds, resized, fgHwnd, maxWidth);
 
                 // 等待并行 UIA 线程就绪（硬上限 uiaBudgetMs + 20ms，绝不卡死），随后在截屏上绘制标尺网格 + SoM 编号
                 if (uiaThread != null) uiaThread.Join(Math.Max(25, uiaBudgetMs + 20));
@@ -2353,21 +2441,63 @@ namespace SkydiveNative
                 long ageMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - captureTs;
                 if (ageMs > maxStaleMs && !_lastMonitorBounds.IsEmpty)
                 {
-                    ulong curHash;
-                    using (var small = CaptureScaledGdi(_lastMonitorBounds, 64))
+                    if (_hasLastCaptureFgHash && _lastCaptureFgHwnd != IntPtr.Zero)
                     {
-                        curHash = ComputeDHash(small);
-                    }
-                    int diff = _hasLastDHash ? HammingDistance(_lastDHash, curHash) : 0;
-                    if (diff >= 14)
-                    {
-                        return new Dictionary<string, object>
+                        // Scoped stale check: only the foreground window content/movement matters;
+                        // animated pixels elsewhere on the desktop must not reject a valid action.
+                        IntPtr curFg = GetForegroundWindow();
+                        if (curFg == IntPtr.Zero || curFg != _lastCaptureFgHwnd)
                         {
-                            { "ok", false },
-                            { "error", "stale_frame_changed" },
-                            { "ageMs", ageMs },
-                            { "hammingDiff", diff }
-                        };
+                            return new Dictionary<string, object>
+                            {
+                                { "ok", false }, { "error", "stale_frame_changed" },
+                                { "ageMs", ageMs }, { "scope", "foreground" }, { "reason", "foreground_changed" }
+                            };
+                        }
+                        Rectangle curPhys = Rectangle.Intersect(_lastMonitorBounds, GetVisibleWindowRect(curFg));
+                        if (!RectsClose(curPhys, _lastCaptureFgPhysRect, 2))
+                        {
+                            return new Dictionary<string, object>
+                            {
+                                { "ok", false }, { "error", "stale_frame_changed" },
+                                { "ageMs", ageMs }, { "scope", "foreground" }, { "reason", "foreground_moved_or_resized" }
+                            };
+                        }
+                        ulong curFgHash;
+                        using (var curResized = CaptureScaledGdi(_lastMonitorBounds, _lastCaptureMaxWidth))
+                        {
+                            curFgHash = ComputeRegionDHash(curResized, _lastCaptureFgDstRect);
+                        }
+                        int fgDiff = HammingDistance(_lastCaptureFgDHash, curFgHash);
+                        if (fgDiff >= 12)
+                        {
+                            return new Dictionary<string, object>
+                            {
+                                { "ok", false }, { "error", "stale_frame_changed" },
+                                { "ageMs", ageMs }, { "scope", "foreground" }, { "reason", "foreground_content_changed" },
+                                { "fgHammingDiff", fgDiff }, { "hammingDiff", fgDiff }
+                            };
+                        }
+                    }
+                    else
+                    {
+                        // Fallback for captures without a usable foreground region signature.
+                        ulong curHash;
+                        using (var small = CaptureScaledGdi(_lastMonitorBounds, 64))
+                        {
+                            curHash = ComputeDHash(small);
+                        }
+                        int diff = _hasLastDHash ? HammingDistance(_lastDHash, curHash) : 0;
+                        if (diff >= 14)
+                        {
+                            return new Dictionary<string, object>
+                            {
+                                { "ok", false },
+                                { "error", "stale_frame_changed" },
+                                { "ageMs", ageMs },
+                                { "hammingDiff", diff }
+                            };
+                        }
                     }
                 }
             }
