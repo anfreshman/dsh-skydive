@@ -395,6 +395,8 @@ test('Objective TYPE_VERIFY detects unfocused silent typing failure vs confirmed
     // 第 3 帧：点准输入框后真正打进去了 -> focusText 读回 "你好"
     { hammingDiff: 0, changedPixels: 145, diffBox: [590, 860, 640, 890], hasZoom: true, hash: 'h1', foreground: { process: 'Feishu', title: '飞书', focusText: '你好', focusIsPassword: false } },
   ])
+  // A real fastHash reports 0 difference after an unfocused type: no screen change occurred.
+  fakeNative.fastHash = async () => ({ ok: true, hash: 'h1', hammingDiff: 0, frameGen: 1, ms: 1 })
   const host = createFakeDshHost({
     llmChunksByCall: [
       [{ type: 'text-delta', text: 't 你好\n' }],
