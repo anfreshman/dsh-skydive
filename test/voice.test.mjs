@@ -10,6 +10,7 @@ import { apply } from '../lib/index.js'
 import { SkydiveEngine } from '../lib/engine.js'
 import { streamViaExternalHttp } from '../lib/llm-fast.js'
 import { cleanTranscript, interpretVoiceCommand, getVoiceStatus, transcribeWav, buildScreenContextForVoice } from '../lib/voice.js'
+import { createDuplexVad, isSelfEchoTranscript } from '../lib/voice-duplex.js'
 
 class FakeNative extends EventEmitter {
   constructor(captures = [{}]) {
@@ -925,5 +926,89 @@ test('General context-grounded ASR repair, idle noise ignore, and clarify -> con
   const snap2 = await engine._runPromise
   assert.equal(snap2.status, 'completed')
 
+  await engine.dispose()
+})
+
+test('Layer-1 全双工声学 VAD：自适应底噪不锁死、远场轻声可捕获、TTS 回声静默抑制且近场插话毫秒级切断', () => {
+  const mkToneFrame = (freqHz, amp, startSample) => {
+    const out = new Int16Array(320)
+    for (let i = 0; i < 320; i++) {
+      const t = (startSample + i) / 16000
+      out[i] = Math.round(Math.sin(2 * Math.PI * freqHz * t) * amp * 32767)
+    }
+    return out
+  }
+
+  // 1. 远场轻声（RMS ~0.015，远低于旧 0.028 静态阈值）+ 360ms 自然句中停顿：必须完整捕获为 1 句不断句
+  const utts1 = []
+  const vad1 = createDuplexVad({ onUtterance: (u) => utts1.push(u) })
+  let s = 0
+  for (let f = 0; f < 25; f++, s += 320) vad1.pushFrame(mkToneFrame(90, 0.002, s), f) // 0.5s 安静底噪
+  for (let f = 25; f < 65; f++, s += 320) vad1.pushFrame(mkToneFrame(520, 0.018, s), f) // 0.8s 轻声前半句
+  for (let f = 65; f < 83; f++, s += 320) vad1.pushFrame(mkToneFrame(90, 0.002, s), f) // 360ms 句中停顿
+  for (let f = 83; f < 123; f++, s += 320) vad1.pushFrame(mkToneFrame(640, 0.018, s), f) // 0.8s 轻声后半句
+  for (let f = 123; f < 170; f++, s += 320) vad1.pushFrame(mkToneFrame(90, 0.002, s), f) // 静默收尾
+  assert.equal(utts1.length, 1, '远场轻声 + 360ms 句中停顿应完整合成 1 句')
+
+  // 2. 嘈杂 60Hz 空调交流嗡声（幅值 0.06 > 旧 0.028 静态阈值）：180Hz 高通 + 自适应底噪，0 误触发、0 锁死
+  const utts2 = []
+  const vad2 = createDuplexVad({ onUtterance: (u) => utts2.push(u) })
+  for (let f = 0; f < 150; f++) vad2.pushFrame(mkToneFrame(60, 0.06, f * 320), f)
+  assert.equal(utts2.length, 0)
+  assert.equal(vad2.getState().inSpeech, false)
+
+  // 3. TTS 播报期间扬声器回声（amp 0.045）不误触发；近场人类插话（amp 0.22）在 <=160ms 内触发 onTtsBargeIn
+  const utts3 = []
+  const cutoffs = []
+  const vad3 = createDuplexVad({
+    onTtsBargeIn: (ev) => cutoffs.push(ev.frameIdx),
+    onUtterance: (u) => utts3.push(u),
+  })
+  for (let f = 0; f < 25; f++) vad3.pushFrame(mkToneFrame(90, 0.002, f * 320), f)
+  vad3.setTtsState({ speaking: true, nowMs: 25 * 20 })
+  for (let f = 25; f < 75; f++) vad3.pushFrame(mkToneFrame(500, 0.045, f * 320), f) // 1s 纯 TTS 回声
+  assert.equal(cutoffs.length, 0, '纯 TTS 回声不应误打断自己')
+  for (let f = 75; f < 115; f++) {
+    vad3.pushFrame(mkToneFrame(700, 0.22, f * 320), f) // 人类近场插话
+    if (cutoffs.length > 0) vad3.setTtsState({ speaking: false, nowMs: f * 20 })
+  }
+  for (let f = 115; f < 165; f++) vad3.pushFrame(mkToneFrame(90, 0.002, f * 320), f)
+  assert.equal(cutoffs.length, 1)
+  assert.ok((cutoffs[0] - 75) * 20 <= 160, `TTS 打断延迟应 <=160ms，实测 ${(cutoffs[0] - 75) * 20}ms`)
+  assert.equal(utts3.length, 1)
+})
+
+test('Layer-B 服务端自回声抑制：过滤大肥鱼刚播报的 TTS 回声且 0 LLM 开销，但真人插话/审批绝不误杀', async () => {
+  // 1. 字面/n-gram 回声检测单元测试
+  const recent = [{ text: '高危确认：即将在微信中按回车发送消息，请主人确认是否发送', ts: 10000 }]
+  const hitExact = isSelfEchoTranscript('即将在微信中按回车发送消息请主人确认', recent, 12500)
+  assert.equal(hitExact.isEcho, true)
+  const hitHumanCancel = isSelfEchoTranscript('别发，先取消一下', recent, 12500)
+  assert.equal(hitHumanCancel.isEcho, false)
+  const hitHumanApprove = isSelfEchoTranscript('好的发吧', recent, 12500)
+  assert.equal(hitHumanApprove.isEcho, false)
+
+  // 2. 引擎集成：高危审批等待态收到麦克风回流的 TTS 自身播报文本 -> self_echo 静默丢弃，0 LLM 调用，审批态纹丝不动
+  const host = createFakeHost()
+  let interpretCalls = 0
+  const engine = new SkydiveEngine(host.ctx, {
+    native: new FakeNative(),
+    voiceInterpretImpl: async () => {
+      interpretCalls++
+      return JSON.stringify({ intent: 'approve', reply: '不应该被调用' })
+    },
+  })
+  engine.recordSpokenReply('高危确认：即将在微信中发送消息，请主人确认一下')
+  const echoRes = await engine.handleVoiceText('高危确认即将在微信中发送消息请主人确认', {
+    provider: 'sensevoice-local',
+    sttMs: 42,
+  })
+  assert.equal(echoRes.intent, 'self_echo')
+  assert.equal(echoRes.routeMode, 'self_echo_suppressed')
+  assert.equal(interpretCalls, 0, '自回声必须 0 LLM 调用直接拦截')
+
+  // 手动打字输入（provider=text）不受麦克风自回声抑制影响
+  const textRes = await engine.handleVoiceText('好的帮我打开记事本', { provider: 'text' })
+  assert.notEqual(textRes.intent, 'self_echo')
   await engine.dispose()
 })
