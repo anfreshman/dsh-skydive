@@ -37,6 +37,15 @@ test('explicit provider+model short-circuits DSH route discovery', async () => {
   assert.equal(route.model, 'pinned-model')
   assert.equal(listed, 0)
   assert.equal(modeled, 0)
+
+  const statusRoute = await resolveDshRoute(ctx, {
+    provider: 'pinned-provider',
+    model: 'pinned-model',
+    includeAvailableProviders: true,
+  })
+  assert.deepEqual(statusRoute.availableProviders, ['deepseek-account'])
+  assert.equal(listed, 1)
+  assert.equal(modeled, 0)
 })
 
 test('engine discovers the DSH route once per run and reuses it for every step', async () => {
