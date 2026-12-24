@@ -1054,7 +1054,10 @@ namespace SkydiveNative
             {
                 using (var g = Graphics.FromImage(small))
                 {
-                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    // HighQualityBilinear performs proper area-averaging so 1280px capture()
+                    // and 64px fastHash() produce consistent dHashes on static screens.
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                     g.DrawImage(bmp, 0, 0, 9, 8);
                 }
                 ulong hash = 0;
@@ -1084,7 +1087,8 @@ namespace SkydiveNative
             {
                 using (var g = Graphics.FromImage(small))
                 {
-                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                     g.DrawImage(source, new Rectangle(0, 0, 9, 8), safe, GraphicsUnit.Pixel);
                 }
                 ulong hash = 0;
