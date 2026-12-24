@@ -194,6 +194,8 @@ namespace SkydiveNative
         private static Dictionary<int, IntPtr> _lastWindowMap = new Dictionary<int, IntPtr>();
         private static RECT _lastFgWinRect;
         private static bool _hasLastFgWinRect = false;
+        private static volatile bool _lastCaptureFocusIsPassword = false;
+        private static IntPtr _lastCaptureFocusHwnd = IntPtr.Zero;
 
         private static bool IsMainWindowChromeControl(System.Windows.Rect rect, string name, bool isOwnedPopup)
         {
@@ -231,6 +233,58 @@ namespace SkydiveNative
         [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+        [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+        [DllImport("imm32.dll")] private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseClipboard();
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool EmptyClipboard();
+        [DllImport("user32.dll")] private static extern uint EnumClipboardFormats(uint format);
+        [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint uFormat);
+        [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+        [DllImport("user32.dll")] private static extern bool IsClipboardFormatAvailable(uint format);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterClipboardFormat(string lpszFormat);
+        [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalLock(IntPtr hMem);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GlobalUnlock(IntPtr hMem);
+        [DllImport("kernel32.dll")] private static extern UIntPtr GlobalSize(IntPtr hMem);
+        [DllImport("kernel32.dll")] private static extern IntPtr GlobalFree(IntPtr hMem);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public uint flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        private const uint WM_IME_CONTROL = 0x0283;
+        private const int IMC_GETCONVERSIONMODE = 0x0001;
+        private const int IMC_SETCONVERSIONMODE = 0x0002;
+        private const int IMC_GETOPENSTATUS = 0x0005;
+        private const int IMC_SETOPENSTATUS = 0x0006;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+        private const int GWL_STYLE = -16;
+        private const int ES_PASSWORD = 0x0020;
+        private const uint EM_GETPASSWORDCHAR = 0x00D2;
+        private const uint GMEM_MOVEABLE = 0x0002;
+        private const uint CF_BITMAP = 2;
+        private const uint CF_DIB = 8;
+        private const uint CF_UNICODETEXT = 13;
+        private const uint CF_HDROP = 15;
+        private const uint CF_DIBV5 = 17;
+        private static readonly uint CfPng = RegisterClipboardFormat("PNG");
+        private static readonly uint CfRtf = RegisterClipboardFormat("Rich Text Format");
+        private static readonly uint CfExcludeMonitor = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
+        private static readonly uint CfCanHistory = RegisterClipboardFormat("CanIncludeInClipboardHistory");
+        private static readonly uint CfCanCloud = RegisterClipboardFormat("CanUploadToCloudClipboard");
         [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
         [DllImport("user32.dll", SetLastError = true)] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
         [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
@@ -352,7 +406,9 @@ namespace SkydiveNative
             { "f1", 0x70 }, { "f2", 0x71 }, { "f3", 0x72 }, { "f4", 0x73 },
             { "f5", 0x74 }, { "f6", 0x75 }, { "f7", 0x76 }, { "f8", 0x77 },
             { "f9", 0x78 }, { "f10", 0x79 }, { "f11", 0x7A }, { "f12", 0x7B },
-            { "minus", 0xBD }, { "-", 0xBD }, { "plus", 0xBB }, { "=", 0xBB },
+            { "minus", 0xBD }, { "-", 0xBD }, { "plus", 0xBB }, { "=", 0xBB }, { "+", 0xBB },
+            { "capslock", 0x14 }, { "numlock", 0x90 }, { "scrolllock", 0x91 },
+            { "printscreen", 0x2C }, { "prtsc", 0x2C }, { "apps", 0x5D }, { "menu", 0x5D }, { "pause", 0x13 },
             { "/", 0xBF }, { ".", 0xBE }, { ",", 0xBC }, { ";", 0xBA },
             { "[", 0xDB }, { "]", 0xDD }, { "\\", 0xDC }, { "'", 0xDE }, { "`", 0xC0 }
         };
@@ -1626,6 +1682,8 @@ namespace SkydiveNative
                         if (focusedEl != null)
                         {
                             try { focusIsPassword = focusedEl.Current.IsPassword; } catch { }
+                            _lastCaptureFocusIsPassword = focusIsPassword;
+                            try { _lastCaptureFocusHwnd = new IntPtr(focusedEl.Current.NativeWindowHandle); } catch { _lastCaptureFocusHwnd = IntPtr.Zero; }
                             try { focusName = Truncate(focusedEl.Current.Name, 60); } catch { }
                             try { focusRole = ShortRole(focusedEl.Current.ControlType); } catch { }
                             if (!focusIsPassword)
@@ -2535,6 +2593,7 @@ namespace SkydiveNative
                     case "click":
                     case "double_click":
                     case "right_click":
+                    case "middle_click":
                     {
                         int x = GetInt(req, "x", -1);
                         int y = GetInt(req, "y", -1);
@@ -2543,7 +2602,7 @@ namespace SkydiveNative
                             MoveNorm(x, y);
                             Thread.Sleep(12);
                         }
-                        string btn = action == "right_click" ? "right" : GetString(req, "button", "left");
+                        string btn = action == "right_click" ? "right" : (action == "middle_click" ? "middle" : GetString(req, "button", "left"));
                         int count = action == "double_click" ? 2 : Math.Max(1, Math.Min(3, GetInt(req, "count", 1)));
                         SendMouseClick(btn, count);
                         break;
@@ -2662,18 +2721,32 @@ namespace SkydiveNative
                     case "type_delta":
                     {
                         string text = GetString(req, "text", "");
-                        if (!string.IsNullOrEmpty(text)) SendUnicodeText(text);
+                        if (!string.IsNullOrEmpty(text)) SendTextRobust(text, false, 50);
                         break;
                     }
 
                     case "type":
                     {
                         string text = GetString(req, "text", "");
-                        if (!string.IsNullOrEmpty(text)) SendUnicodeText(text);
-                        if (GetBool(req, "enter", false))
+                        bool pressEnter = GetBool(req, "enter", false);
+                        if (!string.IsNullOrEmpty(text))
                         {
-                            Thread.Sleep(60);
-                            SendKeyCombo("enter");
+                            SendTextRobust(text, pressEnter, 65);
+                        }
+                        else if (pressEnter)
+                        {
+                            IntPtr imeWnd;
+                            int prevImeOpen, prevConv;
+                            bool imeChanged = SuspendForegroundIme(out imeWnd, out prevImeOpen, out prevConv);
+                            try
+                            {
+                                SendKeyCombo("enter");
+                                if (imeChanged) Thread.Sleep(25);
+                            }
+                            finally
+                            {
+                                if (imeChanged) RestoreForegroundIme(imeWnd, prevImeOpen, prevConv);
+                            }
                         }
                         break;
                     }
@@ -2889,45 +2962,455 @@ namespace SkydiveNative
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
+        private static IntPtr GetFocusedChildHwnd(out IntPtr fgHwnd)
+        {
+            fgHwnd = GetForegroundWindow();
+            if (fgHwnd == IntPtr.Zero) return IntPtr.Zero;
+            uint pid;
+            uint tid = GetWindowThreadProcessId(fgHwnd, out pid);
+            if (tid != 0)
+            {
+                var gui = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
+                if (GetGUIThreadInfo(tid, ref gui) && gui.hwndFocus != IntPtr.Zero)
+                {
+                    return gui.hwndFocus;
+                }
+            }
+            return fgHwnd;
+        }
+
+        private static bool SuspendForegroundIme(out IntPtr imeWnd, out int prevOpenStatus, out int prevConvMode)
+        {
+            imeWnd = IntPtr.Zero;
+            prevOpenStatus = 0;
+            prevConvMode = 0;
+            IntPtr fgHwnd;
+            IntPtr focusHwnd = GetFocusedChildHwnd(out fgHwnd);
+            if (focusHwnd != IntPtr.Zero) imeWnd = ImmGetDefaultIMEWnd(focusHwnd);
+            if (imeWnd == IntPtr.Zero && fgHwnd != IntPtr.Zero && fgHwnd != focusHwnd)
+            {
+                imeWnd = ImmGetDefaultIMEWnd(fgHwnd);
+            }
+            if (imeWnd == IntPtr.Zero) return false;
+            IntPtr resOpen, resConv;
+            if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_GETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out resOpen) != IntPtr.Zero)
+            {
+                prevOpenStatus = resOpen.ToInt32();
+            }
+            if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_GETCONVERSIONMODE), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out resConv) != IntPtr.Zero)
+            {
+                prevConvMode = resConv.ToInt32();
+            }
+            bool changed = false;
+            if (prevConvMode != 0)
+            {
+                IntPtr tmp;
+                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETCONVERSIONMODE), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
+                changed = true;
+            }
+            if (prevOpenStatus != 0)
+            {
+                IntPtr tmp;
+                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
+                changed = true;
+            }
+            // Also try fgHwnd's IME window if different from focusHwnd's IME window
+            if (fgHwnd != IntPtr.Zero && fgHwnd != focusHwnd)
+            {
+                IntPtr fgIme = ImmGetDefaultIMEWnd(fgHwnd);
+                if (fgIme != IntPtr.Zero && fgIme != imeWnd)
+                {
+                    IntPtr tmp;
+                    SendMessageTimeout(fgIme, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
+                }
+            }
+            return changed;
+        }
+
+        private static void RestoreForegroundIme(IntPtr imeWnd, int prevOpenStatus, int prevConvMode)
+        {
+            if (imeWnd == IntPtr.Zero) return;
+            IntPtr res;
+            if (prevOpenStatus != 0)
+            {
+                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), new IntPtr(prevOpenStatus), SMTO_ABORTIFHUNG, 60, out res);
+            }
+            if (prevConvMode != 0)
+            {
+                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETCONVERSIONMODE), new IntPtr(prevConvMode), SMTO_ABORTIFHUNG, 60, out res);
+            }
+        }
+
+        private static bool IsFocusedControlPasswordOrConsole()
+        {
+            IntPtr fgHwnd;
+            IntPtr focusHwnd = GetFocusedChildHwnd(out fgHwnd);
+            if (focusHwnd != IntPtr.Zero)
+            {
+                int style = GetWindowLong(focusHwnd, GWL_STYLE);
+                if ((style & ES_PASSWORD) != 0) return true;
+                IntPtr pwdChar;
+                if (SendMessageTimeout(focusHwnd, EM_GETPASSWORDCHAR, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 40, out pwdChar) != IntPtr.Zero && pwdChar != IntPtr.Zero)
+                {
+                    return true;
+                }
+                if (_lastCaptureFocusIsPassword && _lastCaptureFocusHwnd != IntPtr.Zero &&
+                    (_lastCaptureFocusHwnd == focusHwnd || _lastCaptureFocusHwnd == fgHwnd))
+                {
+                    return true;
+                }
+            }
+            var cls = new StringBuilder(128);
+            if (fgHwnd != IntPtr.Zero && GetClassName(fgHwnd, cls, cls.Capacity) > 0)
+            {
+                string c = cls.ToString();
+                if (c.Equals("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase) ||
+                    c.Equals("mintty", StringComparison.OrdinalIgnoreCase) ||
+                    c.Equals("PuTTY", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private sealed class ClipboardSnapshot : IDisposable
+        {
+            public List<KeyValuePair<uint, byte[]>> Formats = new List<KeyValuePair<uint, byte[]>>();
+            public Bitmap FallbackBitmap = null;
+            public bool HasContent = false;
+            public bool HasTextOrFiles = false;
+
+            public void Dispose()
+            {
+                if (FallbackBitmap != null)
+                {
+                    try { FallbackBitmap.Dispose(); } catch { }
+                    FallbackBitmap = null;
+                }
+            }
+        }
+
+        private static bool OpenClipboardWithRetry()
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                if (OpenClipboard(IntPtr.Zero)) return true;
+                Thread.Sleep(8);
+            }
+            return false;
+        }
+
+        // Explicit safe allowlist: avoids calling GetClipboardData on arbitrary Electron/Office
+        // delay-rendered OLE formats (which can trigger synchronous WM_RENDERFORMAT hangs).
+        private static ClipboardSnapshot CaptureClipboardSnapshot()
+        {
+            var snap = new ClipboardSnapshot();
+            bool hasImage = false;
+            uint[] safeFormats = new[] { CF_UNICODETEXT, CF_HDROP, CF_DIBV5, CF_DIB, CfPng, CfRtf };
+            if (!OpenClipboardWithRetry()) return null;
+            try
+            {
+                hasImage = IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5);
+                snap.HasTextOrFiles = IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_HDROP);
+                if (hasImage && !snap.HasTextOrFiles && IsClipboardFormatAvailable(CF_BITMAP))
+                {
+                    IntPtr hBmp = GetClipboardData(CF_BITMAP);
+                    if (hBmp != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            using (var img = Image.FromHbitmap(hBmp))
+                            {
+                                snap.FallbackBitmap = new Bitmap(img);
+                                snap.HasContent = true;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                foreach (uint fmt in safeFormats)
+                {
+                    if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) continue;
+                    // For image-only clipboards we already captured pixel-exact Bitmap via pure Win32 CF_BITMAP above
+                    if (snap.FallbackBitmap != null && !snap.HasTextOrFiles && (fmt == CF_DIB || fmt == CF_DIBV5)) continue;
+                    snap.HasContent = true;
+                    IntPtr hData = GetClipboardData(fmt);
+                    if (hData == IntPtr.Zero) continue;
+                    ulong size = GlobalSize(hData).ToUInt64();
+                    if (size == 0 || size > 32UL * 1024UL * 1024UL) continue;
+                    IntPtr ptr = GlobalLock(hData);
+                    if (ptr == IntPtr.Zero) continue;
+                    try
+                    {
+                        var bytes = new byte[(int)size];
+                        Marshal.Copy(ptr, bytes, 0, bytes.Length);
+                        snap.Formats.Add(new KeyValuePair<uint, byte[]>(fmt, bytes));
+                    }
+                    finally
+                    {
+                        GlobalUnlock(hData);
+                    }
+                }
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+            return snap;
+        }
+
+        private static void SetClipboardBytes(uint fmt, byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return;
+            IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
+            if (hMem == IntPtr.Zero) return;
+            IntPtr ptr = GlobalLock(hMem);
+            if (ptr == IntPtr.Zero)
+            {
+                GlobalFree(hMem);
+                return;
+            }
+            try
+            {
+                Marshal.Copy(bytes, 0, ptr, bytes.Length);
+            }
+            finally
+            {
+                GlobalUnlock(hMem);
+            }
+            if (SetClipboardData(fmt, hMem) == IntPtr.Zero)
+            {
+                GlobalFree(hMem);
+            }
+        }
+
+        private static byte[] BitmapToDibBytes(Bitmap src)
+        {
+            if (src == null) return null;
+            int w = src.Width;
+            int h = src.Height;
+            if (w <= 0 || h <= 0) return null;
+            // Convert to canonical 32bpp RGB bottom-up BI_RGB DIB (40-byte BITMAPINFOHEADER + BGRA pixels)
+            // Pure Win32 CF_DIB avoids WinForms OleSetClipboard COM server hangs in console STA processes.
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.DrawImageUnscaled(src, 0, 0);
+                }
+                int stride = w * 4;
+                int headerSize = 40;
+                int imgSize = stride * h;
+                var dib = new byte[headerSize + imgSize];
+                Buffer.BlockCopy(BitConverter.GetBytes(headerSize), 0, dib, 0, 4);     // biSize
+                Buffer.BlockCopy(BitConverter.GetBytes(w), 0, dib, 4, 4);              // biWidth
+                Buffer.BlockCopy(BitConverter.GetBytes(h), 0, dib, 8, 4);              // biHeight (positive = bottom-up)
+                Buffer.BlockCopy(BitConverter.GetBytes((short)1), 0, dib, 12, 2);      // biPlanes
+                Buffer.BlockCopy(BitConverter.GetBytes((short)32), 0, dib, 14, 2);     // biBitCount
+                // biCompression = 0 (BI_RGB)
+                Buffer.BlockCopy(BitConverter.GetBytes(imgSize), 0, dib, 20, 4);       // biSizeImage
+
+                var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    for (int y = 0; y < h; y++)
+                    {
+                        IntPtr srcRow = new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride);
+                        int dstOff = headerSize + (h - 1 - y) * stride;
+                        Marshal.Copy(srcRow, dib, dstOff, stride);
+                    }
+                }
+                finally
+                {
+                    bmp.UnlockBits(bd);
+                }
+                return dib;
+            }
+        }
+
+        private static void RestoreClipboardSnapshot(ClipboardSnapshot snap)
+        {
+            if (snap == null) return;
+            if (snap.FallbackBitmap != null && !snap.HasTextOrFiles)
+            {
+                byte[] dib = BitmapToDibBytes(snap.FallbackBitmap);
+                if (dib != null && OpenClipboardWithRetry())
+                {
+                    try
+                    {
+                        EmptyClipboard();
+                        SetClipboardBytes(CF_DIB, dib);
+                    }
+                    finally
+                    {
+                        CloseClipboard();
+                    }
+                }
+                return;
+            }
+            if (!OpenClipboardWithRetry()) return;
+            try
+            {
+                EmptyClipboard();
+                foreach (var kv in snap.Formats)
+                {
+                    SetClipboardBytes(kv.Key, kv.Value);
+                }
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
+
+        private static bool TryPasteTextViaClipboard(string text, int pasteSettleMs)
+        {
+            if (IsFocusedControlPasswordOrConsole()) return false;
+            using (var snap = CaptureClipboardSnapshot())
+            {
+                if (snap == null) return false;
+                string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
+                byte[] utf16 = Encoding.Unicode.GetBytes(normalized + "\0");
+                byte[] zeroDword = new byte[4];
+
+                if (!OpenClipboardWithRetry()) return false;
+                uint seqAfterSet = 0;
+                try
+                {
+                    EmptyClipboard();
+                    SetClipboardBytes(CF_UNICODETEXT, utf16);
+                    if (CfExcludeMonitor != 0) SetClipboardBytes(CfExcludeMonitor, zeroDword);
+                    if (CfCanHistory != 0) SetClipboardBytes(CfCanHistory, zeroDword);
+                    if (CfCanCloud != 0) SetClipboardBytes(CfCanCloud, zeroDword);
+                }
+                finally
+                {
+                    CloseClipboard();
+                    seqAfterSet = GetClipboardSequenceNumber();
+                }
+
+                try
+                {
+                    SendKeyCombo("ctrl+v");
+                    Thread.Sleep(Math.Max(20, pasteSettleMs));
+                }
+                finally
+                {
+                    if (GetClipboardSequenceNumber() == seqAfterSet)
+                    {
+                        RestoreClipboardSnapshot(snap);
+                    }
+                }
+                return true;
+            }
+        }
+
+        private static void SendTextRobust(string text, bool pressEnter, int pasteSettleMs)
+        {
+            IntPtr imeWnd;
+            int prevImeOpen, prevConv;
+            bool imeChanged = SuspendForegroundIme(out imeWnd, out prevImeOpen, out prevConv);
+            try
+            {
+                if (!TryPasteTextViaClipboard(text, pasteSettleMs))
+                {
+                    SendUnicodeTextRaw(text);
+                    if (imeChanged) Thread.Sleep(25);
+                }
+                if (pressEnter)
+                {
+                    // Re-assert IME closed right before Enter in case RichEdit/TSF re-synced after WM_PASTE
+                    if (imeWnd != IntPtr.Zero)
+                    {
+                        IntPtr tmp;
+                        SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
+                    }
+                    Thread.Sleep(25);
+                    SendKeyCombo("enter");
+                    if (imeChanged) Thread.Sleep(35);
+                }
+            }
+            finally
+            {
+                if (imeChanged) RestoreForegroundIme(imeWnd, prevImeOpen, prevConv);
+            }
+        }
+
         private static void SendUnicodeText(string text)
         {
-            var list = new List<INPUT>(text.Length * 2);
-            foreach (char ch in text)
+            IntPtr imeWnd;
+            int prevImeOpen, prevConv;
+            bool imeChanged = SuspendForegroundIme(out imeWnd, out prevImeOpen, out prevConv);
+            try
             {
+                SendUnicodeTextRaw(text);
+                // Allow target UI thread message loop to dequeue async SendInput VK_PACKET events
+                // BEFORE synchronously restoring IME open status.
+                if (imeChanged) Thread.Sleep(25);
+            }
+            finally
+            {
+                if (imeChanged) RestoreForegroundIme(imeWnd, prevImeOpen, prevConv);
+            }
+        }
+
+        private static void SendUnicodeTextRaw(string text)
+        {
+            bool pace = text.Length > 4;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
                 if (ch == '\r') continue;
                 if (ch == '\n')
                 {
-                    var enterDown = new INPUT { type = INPUT_KEYBOARD };
-                    enterDown.u.ki.wVk = 0x0D;
-                    enterDown.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                    var enterUp = new INPUT { type = INPUT_KEYBOARD };
-                    enterUp.u.ki.wVk = 0x0D;
-                    enterUp.u.ki.dwFlags = KEYEVENTF_KEYUP;
-                    enterUp.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                    list.Add(enterDown);
-                    list.Add(enterUp);
+                    var enterInp = new INPUT[2];
+                    enterInp[0].type = INPUT_KEYBOARD;
+                    enterInp[0].u.ki.wVk = 0x0D;
+                    enterInp[0].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                    enterInp[1].type = INPUT_KEYBOARD;
+                    enterInp[1].u.ki.wVk = 0x0D;
+                    enterInp[1].u.ki.dwFlags = KEYEVENTF_KEYUP;
+                    enterInp[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                    SendInput(2, enterInp, Marshal.SizeOf(typeof(INPUT)));
+                    if (pace) Thread.Sleep(1);
                     continue;
                 }
-                var down = new INPUT { type = INPUT_KEYBOARD };
-                down.u.ki.wScan = ch;
-                down.u.ki.dwFlags = KEYEVENTF_UNICODE;
-                down.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                var up = new INPUT { type = INPUT_KEYBOARD };
-                up.u.ki.wScan = ch;
-                up.u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-                up.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                list.Add(down);
-                list.Add(up);
-            }
-            if (list.Count > 0)
-            {
-                SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+                // Keep UTF-16 surrogate pairs (e.g. emojis) together in one atomic SendInput call
+                if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                {
+                    char low = text[++i];
+                    var pairInp = new INPUT[4];
+                    pairInp[0].type = INPUT_KEYBOARD; pairInp[0].u.ki.wScan = ch; pairInp[0].u.ki.dwFlags = KEYEVENTF_UNICODE; pairInp[0].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                    pairInp[1].type = INPUT_KEYBOARD; pairInp[1].u.ki.wScan = low; pairInp[1].u.ki.dwFlags = KEYEVENTF_UNICODE; pairInp[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                    pairInp[2].type = INPUT_KEYBOARD; pairInp[2].u.ki.wScan = ch; pairInp[2].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP; pairInp[2].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                    pairInp[3].type = INPUT_KEYBOARD; pairInp[3].u.ki.wScan = low; pairInp[3].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP; pairInp[3].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                    SendInput(4, pairInp, Marshal.SizeOf(typeof(INPUT)));
+                    if (pace) Thread.Sleep(1);
+                    continue;
+                }
+                var inp = new INPUT[2];
+                inp[0].type = INPUT_KEYBOARD;
+                inp[0].u.ki.wScan = ch;
+                inp[0].u.ki.dwFlags = KEYEVENTF_UNICODE;
+                inp[0].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                inp[1].type = INPUT_KEYBOARD;
+                inp[1].u.ki.wScan = ch;
+                inp[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                inp[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                SendInput(2, inp, Marshal.SizeOf(typeof(INPUT)));
+                if (pace) Thread.Sleep(1);
             }
         }
 
         private static void SendKeyCombo(string combo)
         {
-            string[] parts = combo.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+            string normalizedCombo = (combo ?? "").Trim();
+            if (normalizedCombo.EndsWith("++", StringComparison.Ordinal))
+            {
+                normalizedCombo = normalizedCombo.Substring(0, normalizedCombo.Length - 1) + "plus";
+            }
+            string[] parts = normalizedCombo.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
             var vks = new List<ushort>();
             foreach (var raw in parts)
             {
@@ -2948,24 +3431,57 @@ namespace SkydiveNative
             }
             if (vks.Count == 0) return;
 
-            var inputs = new List<INPUT>(vks.Count * 2);
-            for (int i = 0; i < vks.Count; i++)
+            if (vks.Count == 1)
             {
-                var d = new INPUT { type = INPUT_KEYBOARD };
-                d.u.ki.wVk = vks[i];
-                if (ExtendedKeys.Contains(vks[i])) d.u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-                d.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                inputs.Add(d);
+                var single = new INPUT[2];
+                single[0].type = INPUT_KEYBOARD;
+                single[0].u.ki.wVk = vks[0];
+                if (ExtendedKeys.Contains(vks[0])) single[0].u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+                single[0].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                single[1].type = INPUT_KEYBOARD;
+                single[1].u.ki.wVk = vks[0];
+                single[1].u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(vks[0]) ? KEYEVENTF_EXTENDEDKEY : 0u);
+                single[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                SendInput(2, single, Marshal.SizeOf(typeof(INPUT)));
+                return;
             }
-            for (int i = vks.Count - 1; i >= 0; i--)
+
+            // Multi-key combo: press modifiers first, pause 6ms so Chromium/Electron/WinUI3 register modifier state,
+            // press & release main key, then release modifiers cleanly.
+            var modsDown = new INPUT[vks.Count - 1];
+            for (int i = 0; i < vks.Count - 1; i++)
             {
-                var u = new INPUT { type = INPUT_KEYBOARD };
-                u.u.ki.wVk = vks[i];
-                u.u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(vks[i]) ? KEYEVENTF_EXTENDEDKEY : 0u);
-                u.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                inputs.Add(u);
+                modsDown[i].type = INPUT_KEYBOARD;
+                modsDown[i].u.ki.wVk = vks[i];
+                if (ExtendedKeys.Contains(vks[i])) modsDown[i].u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+                modsDown[i].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
             }
-            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+            SendInput((uint)modsDown.Length, modsDown, Marshal.SizeOf(typeof(INPUT)));
+            Thread.Sleep(6);
+
+            ushort mainVk = vks[vks.Count - 1];
+            var mainTap = new INPUT[2];
+            mainTap[0].type = INPUT_KEYBOARD;
+            mainTap[0].u.ki.wVk = mainVk;
+            if (ExtendedKeys.Contains(mainVk)) mainTap[0].u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+            mainTap[0].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+            mainTap[1].type = INPUT_KEYBOARD;
+            mainTap[1].u.ki.wVk = mainVk;
+            mainTap[1].u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(mainVk) ? KEYEVENTF_EXTENDEDKEY : 0u);
+            mainTap[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+            SendInput(2, mainTap, Marshal.SizeOf(typeof(INPUT)));
+            Thread.Sleep(6);
+
+            var modsUp = new INPUT[vks.Count - 1];
+            for (int i = 0; i < vks.Count - 1; i++)
+            {
+                ushort mv = vks[vks.Count - 2 - i];
+                modsUp[i].type = INPUT_KEYBOARD;
+                modsUp[i].u.ki.wVk = mv;
+                modsUp[i].u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(mv) ? KEYEVENTF_EXTENDEDKEY : 0u);
+                modsUp[i].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+            }
+            SendInput((uint)modsUp.Length, modsUp, Marshal.SizeOf(typeof(INPUT)));
         }
 
         private static ImageCodecInfo FindJpegCodec()
