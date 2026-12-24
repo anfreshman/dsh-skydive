@@ -2522,9 +2522,9 @@ namespace SkydiveNative
                             };
                         }
                         ulong curFgHash;
-                        using (var curResized = CaptureScaledGdi(_lastMonitorBounds, _lastCaptureMaxWidth))
+                        using (var fgSmall = CaptureScaledGdi(curPhys, 64))
                         {
-                            curFgHash = ComputeRegionDHash(curResized, _lastCaptureFgDstRect);
+                            curFgHash = ComputeDHash(fgSmall);
                         }
                         int fgDiff = HammingDistance(_lastCaptureFgDHash, curFgHash);
                         if (fgDiff >= 12)
