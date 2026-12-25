@@ -188,6 +188,16 @@ namespace SkydiveNative
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseDesktop(IntPtr hDesktop);
+        private const uint DESKTOP_READOBJECTS = 0x0001;
+        [DllImport("user32.dll")] private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint crKey, out byte bAlpha, out uint dwFlags);
+        private const int WS_EX_TRANSPARENT_WIN = 0x00000020;
+        private const int WS_EX_TOOLWINDOW_WIN = 0x00000080;
+        private const int WS_EX_APPWINDOW_WIN = 0x00040000;
+        private const int WS_EX_LAYERED_WIN = 0x00080000;
+        private const int WS_EX_NOACTIVATE_WIN = 0x08000000;
+        private const uint LWA_ALPHA_WIN = 0x00000002;
         [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
         [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvRect, int cbAttribute);
         private const int DWMWA_CLOAKED = 14;
@@ -282,6 +292,7 @@ namespace SkydiveNative
         private const uint CF_DIBV5 = 17;
         private static readonly uint CfPng = RegisterClipboardFormat("PNG");
         private static readonly uint CfRtf = RegisterClipboardFormat("Rich Text Format");
+        private static readonly uint CfPreferredDropEffect = RegisterClipboardFormat("Preferred DropEffect");
         private static readonly uint CfExcludeMonitor = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
         private static readonly uint CfCanHistory = RegisterClipboardFormat("CanIncludeInClipboardHistory");
         private static readonly uint CfCanCloud = RegisterClipboardFormat("CanUploadToCloudClipboard");
@@ -409,8 +420,16 @@ namespace SkydiveNative
             { "minus", 0xBD }, { "-", 0xBD }, { "plus", 0xBB }, { "=", 0xBB }, { "+", 0xBB },
             { "capslock", 0x14 }, { "numlock", 0x90 }, { "scrolllock", 0x91 },
             { "printscreen", 0x2C }, { "prtsc", 0x2C }, { "apps", 0x5D }, { "menu", 0x5D }, { "pause", 0x13 },
-            { "/", 0xBF }, { ".", 0xBE }, { ",", 0xBC }, { ";", 0xBA },
-            { "[", 0xDB }, { "]", 0xDD }, { "\\", 0xDC }, { "'", 0xDE }, { "`", 0xC0 }
+            { "/", 0xBF }, { "slash", 0xBF },
+            { ".", 0xBE }, { "period", 0xBE }, { "dot", 0xBE },
+            { ",", 0xBC }, { "comma", 0xBC },
+            { ";", 0xBA }, { "semicolon", 0xBA },
+            { "[", 0xDB }, { "bracketleft", 0xDB }, { "lbracket", 0xDB },
+            { "]", 0xDD }, { "bracketright", 0xDD }, { "rbracket", 0xDD },
+            { "\\", 0xDC }, { "backslash", 0xDC },
+            { "'", 0xDE }, { "quote", 0xDE }, { "apostrophe", 0xDE },
+            { "`", 0xC0 }, { "grave", 0xC0 }, { "backtick", 0xC0 }, { "tilde", 0xC0 }, { "oem_3", 0xC0 },
+            { "equal", 0xBB }, { "equals", 0xBB }
         };
 
         private static readonly HashSet<ushort> ExtendedKeys = new HashSet<ushort>
@@ -801,6 +820,18 @@ namespace SkydiveNative
                    cls.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsSecureDesktopActive()
+        {
+            try
+            {
+                IntPtr hDesk = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+                if (hDesk == IntPtr.Zero) return true;
+                CloseDesktop(hDesk);
+                return false;
+            }
+            catch { return false; }
+        }
+
         private static bool IsWindowCloaked(IntPtr hWnd)
         {
             try
@@ -810,6 +841,35 @@ namespace SkydiveNative
                 return hr == 0 && cloaked != 0;
             }
             catch { return false; }
+        }
+
+        // Standard Windows Alt+Tab / Taskbar eligibility check:
+        // Filters out invisible GPU/game overlays (NVIDIA GeForce Overlay, Steam/Discord overlays),
+        // non-activatable HUDs, click-through layered windows, and elevated auxiliary toolbars (e.g. ExceptionToolBar*)
+        // that would otherwise pollute OPEN_WINDOWS or poison the run with UIPI if switched to.
+        private static bool IsUserSwitchableWindow(IntPtr hWnd)
+        {
+            try
+            {
+                int ex = GetWindowLong(hWnd, GWL_EXSTYLE);
+                bool isAppWindow = (ex & WS_EX_APPWINDOW_WIN) != 0;
+                if ((ex & WS_EX_NOACTIVATE_WIN) != 0) return false;
+                if ((ex & WS_EX_TOOLWINDOW_WIN) != 0 && !isAppWindow) return false;
+                if ((ex & WS_EX_LAYERED_WIN) != 0)
+                {
+                    if ((ex & WS_EX_TRANSPARENT_WIN) != 0) return false;
+                    uint crKey, lwaFlags;
+                    byte alpha;
+                    if (GetLayeredWindowAttributes(hWnd, out crKey, out alpha, out lwaFlags) &&
+                        (lwaFlags & LWA_ALPHA_WIN) != 0 && alpha == 0)
+                    {
+                        return false;
+                    }
+                }
+                if (!isAppWindow && GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return false;
+                return true;
+            }
+            catch { return true; }
         }
 
         private static void ListAppContext(
@@ -851,6 +911,7 @@ namespace SkydiveNative
                 string key = proc == "ApplicationFrameHost" ? ("UWP:" + title) : proc;
                 if (vis)
                 {
+                    if (!IsUserSwitchableWindow(hWnd)) return true;
                     if (!IsWindowCloaked(hWnd))
                     {
                         bool iconic = IsIconic(hWnd);
@@ -1940,7 +2001,8 @@ namespace SkydiveNative
                         { "focusRole", focusRole },
                         { "focusText", focusText },
                         { "focusIsPassword", focusIsPassword },
-                        { "isElevated", IsWindowElevatedAboveUs(fgHwnd) }
+                        { "isElevated", IsWindowElevatedAboveUs(fgHwnd) },
+                        { "isSecureDesktop", IsSecureDesktopActive() }
                     }
                 },
                 { "dialogTexts", dialogSnap },
@@ -2724,9 +2786,15 @@ namespace SkydiveNative
 
                     case "type_delta":
                     {
-                        string text = GetString(req, "text", "");
-                        if (!string.IsNullOrEmpty(text)) SendTextRobust(text, false, 50);
-                        break;
+                        // Atomic paste avoids fragmenting spreadsheet cells/formulas/URL bars into
+                        // multiple Ctrl+V overwrites; engine.js automatically falls back to full atomic `type`.
+                        sw.Stop();
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", "atomic_paste_preferred" },
+                            { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
+                        };
                     }
 
                     case "type":
@@ -3111,7 +3179,7 @@ namespace SkydiveNative
         {
             var snap = new ClipboardSnapshot();
             bool hasImage = false;
-            uint[] safeFormats = new[] { CF_UNICODETEXT, CF_HDROP, CF_DIBV5, CF_DIB, CfPng, CfRtf };
+            uint[] safeFormats = new[] { CF_UNICODETEXT, CF_HDROP, CfPreferredDropEffect, CF_DIBV5, CF_DIB, CfPng, CfRtf };
             if (!OpenClipboardWithRetry()) return null;
             try
             {

@@ -192,6 +192,196 @@ test('Engine executes pure-DS progressive 2-stage crop-zoom (z) with anti-drift 
   await engine.dispose()
 })
 
+test('zoom_click returning none holds batch with zero misclick and injects ZOOM_TARGET_NOT_IN_CROP', async () => {
+  const fakeNative = new FakeNative()
+  const prompts = []
+  const calls = [
+    [{ type: 'text-delta', text: 'z 715 240 body tab\nt SHOULD_NOT_TYPE\n' }],
+    [{ type: 'text-delta', text: 'done recovered\n' }],
+  ]
+  let idx = 0
+  const ctx = {
+    attachments: { async saveImage() { return { attachmentId: 'a1' } } },
+    llm: {
+      listProviders() { return [{ id: 'deepseek-account' }] },
+      async listModels() { return [{ id: 'deepseek-flash' }] },
+      async *stream({ messages }) {
+        const lastPart = messages[0]?.content?.at?.(-1)
+        prompts.push(typeof lastPart === 'string' ? lastPart : String(lastPart?.text || ''))
+        for (const ch of calls[Math.min(idx++, calls.length - 1)]) yield ch
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    get(k) { return this[k] ?? null },
+  }
+  const engine = new SkydiveEngine(ctx, {
+    native: fakeNative,
+    config: { cropZoomSize: 512, progressiveCropZoom: true, maxSteps: 6 },
+    grounderImpl: async ({ kind }) => (kind === 'crop_zoom' ? 'none' : null),
+  })
+  const snap = await engine.runToCompletion('点击 Body 标签页')
+  assert.equal(snap.status, 'completed')
+  assert.equal(fakeNative.actions.length, 0, 'Must NOT click or type when target is absent from crop')
+  assert.ok(snap.history.some((h) => h.kind === 'batch_held' && h.error === 'target_not_in_crop'))
+  assert.match(prompts[1], /ZOOM_TARGET_NOT_IN_CROP/)
+  await engine.dispose()
+})
+
+test('FORBIDDEN_BOTH_CLICK_AND_ZOOM_BLOCKED stops contradicting itself and REPEATED_TYPE_WARNING catches stuck cell typing', async () => {
+  let stepNum = 0
+  const prompts = []
+  const fakeNative = new FakeNative()
+  fakeNative.fastHash = async () => ({ ok: true, hash: 'h0', hammingDiff: 0, frameGen: 1 })
+  fakeNative.capture = async () => {
+    stepNum++
+    return {
+      ok: true,
+      frameGen: stepNum,
+      hash: 'h0',
+      hammingDiff: 0,
+      changedPixels: 0,
+      width: 1280,
+      height: 720,
+      bytes: 128,
+      jpegBase64: Buffer.from('fake-full').toString('base64'),
+      cursor: { x: 500, y: 500 },
+      foreground: { process: 'Postman', title: 'Postman', focusIsPassword: false },
+      elements: [{ id: 1, r: 'Button', n: stepNum <= 4 ? 'static-btn' : `hover-${stepNum}`, x: 100, y: 100, pw: false }],
+      captureTs: Date.now(),
+    }
+  }
+
+  const calls = [
+    [{ type: 'text-delta', text: 'z 860 250 Send button\n' }],
+    [{ type: 'text-delta', text: 'z 860 250 Send button\n' }],
+    [{ type: 'text-delta', text: 'c 530 390\nt status\n' }],
+    [{ type: 'text-delta', text: 'c 530 390\nt status\n' }],
+    [{ type: 'text-delta', text: 'done ok\n' }],
+  ]
+  let idx = 0
+  const ctx = {
+    attachments: { async saveImage() { return { attachmentId: 'a1' } } },
+    llm: {
+      listProviders() { return [{ id: 'deepseek-account' }] },
+      async listModels() { return [{ id: 'deepseek-flash' }] },
+      async *stream({ messages }) {
+        const lastPart = messages[0]?.content?.at?.(-1)
+        prompts.push(typeof lastPart === 'string' ? lastPart : String(lastPart?.text || ''))
+        for (const ch of calls[Math.min(idx++, calls.length - 1)]) yield ch
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    get(k) { return this[k] ?? null },
+  }
+  const engine = new SkydiveEngine(ctx, {
+    native: fakeNative,
+    config: { cropZoomSize: 512, progressiveCropZoom: false, verifyBeforeDone: false, maxSteps: 8 },
+    grounderImpl: async () => 'c 500 500',
+  })
+  const snap = await engine.runToCompletion('测试重复输入与重复zoom保护')
+  assert.equal(snap.status, 'completed')
+  assert.ok(prompts.some((p) => /FORBIDDEN_BOTH_CLICK_AND_ZOOM_BLOCKED/.test(p) && !/Use "z x y <target>"/.test(p.split('FORBIDDEN_BOTH_CLICK_AND_ZOOM_BLOCKED')[1].split('\n')[0])))
+  assert.ok(prompts.some((p) => /REPEATED_TYPE_WARNING.*status/.test(p)))
+  await engine.dispose()
+})
+
+test('Pressing Esc with small UI/pixel change clears stale failedClicks so valid UIA toolbar buttons are not deadlocked', async () => {
+  let stepNum = 0
+  const fakeNative = new FakeNative()
+  fakeNative.fastHash = async () => ({ ok: true, hash: 'h0', hammingDiff: 0, frameGen: 1 })
+  fakeNative.capture = async () => {
+    stepNum++
+    // Step 1-3: static 0px diff so (189,226) gets added to failedClicks
+    // Step 4 (after Esc): small 24px menu-dismiss change + UIA update clears failedClicks
+    const dismissed = stepNum >= 4
+    return {
+      ok: true,
+      frameGen: stepNum,
+      hash: dismissed ? 'h-esc' : 'h0',
+      hammingDiff: dismissed ? 1 : 0,
+      changedPixels: dismissed ? 24 : 0,
+      width: 1280,
+      height: 720,
+      bytes: 128,
+      jpegBase64: Buffer.from('fake-full').toString('base64'),
+      cursor: { x: 500, y: 500 },
+      foreground: { process: 'app', title: 'Editor', focusIsPassword: false },
+      elements: [
+        { id: 1, r: 'Button', n: dismissed ? '翻转-idle' : '翻转-open', x: 189, y: 226, pw: false },
+      ],
+      captureTs: Date.now(),
+    }
+  }
+  const calls = [
+    [{ type: 'text-delta', text: 'c 189 226\n' }],
+    [{ type: 'text-delta', text: 'c 189 226\n' }],
+    [{ type: 'text-delta', text: 'k esc\n' }],
+    [{ type: 'text-delta', text: 'c #1\n' }],
+    [{ type: 'text-delta', text: 'done flipped\n' }],
+  ]
+  let idx = 0
+  const ctx = {
+    attachments: { async saveImage() { return { attachmentId: 'a1' } } },
+    llm: {
+      listProviders() { return [{ id: 'deepseek-account' }] },
+      async listModels() { return [{ id: 'deepseek-flash' }] },
+      async *stream() {
+        for (const ch of calls[Math.min(idx++, calls.length - 1)]) yield ch
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    get(k) { return this[k] ?? null },
+  }
+  const engine = new SkydiveEngine(ctx, {
+    native: fakeNative,
+    config: { verifyBeforeDone: false, maxSteps: 8 },
+  })
+  const snap = await engine.runToCompletion('按 Esc 重置菜单后重新点击工具栏按钮')
+  assert.equal(snap.status, 'completed')
+  assert.equal(snap.history.some((h) => h.kind === 'blocked_repeat'), false, 'c #1 after Esc menu dismissal must NOT be blocked by stale failedClicks')
+  assert.equal(fakeNative.actions.filter((a) => a.action === 'click').length, 3)
+  await engine.dispose()
+})
+
+test('Windows Secure Desktop (UAC / Lock Screen) pauses immediately with zero LLM calls', async () => {
+  let llmCalls = 0
+  const fakeNative = new FakeNative()
+  fakeNative.capture = async () => ({
+    ok: true,
+    frameGen: 1,
+    hash: 'h0',
+    hammingDiff: 0,
+    changedPixels: 0,
+    width: 1280,
+    height: 720,
+    bytes: 64,
+    jpegBase64: Buffer.from('black').toString('base64'),
+    cursor: { x: 500, y: 500 },
+    foreground: { process: '', title: '', focusIsPassword: false, isElevated: false, isSecureDesktop: true },
+    elements: [],
+    captureTs: Date.now(),
+  })
+  const ctx = {
+    attachments: { async saveImage() { return { attachmentId: 'a1' } } },
+    llm: {
+      listProviders() { return [{ id: 'deepseek-account' }] },
+      async listModels() { return [{ id: 'deepseek-flash' }] },
+      async *stream() {
+        llmCalls++
+        yield { type: 'text-delta', text: 'done never\n' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    get(k) { return this[k] ?? null },
+  }
+  const engine = new SkydiveEngine(ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('打开需要管理员权限的启动器')
+  assert.equal(snap.status, 'paused_takeover')
+  assert.equal(snap.preemptReason, 'windows_secure_desktop')
+  assert.equal(llmCalls, 0, 'Must pause before burning any LLM calls on UAC/Lock Screen')
+  await engine.dispose()
+})
+
 test('Live Windows native `crop` RPC supports both 1:1 native 512x512 and 2x upscaled tight 256->512 patches', { skip: process.platform !== 'win32' }, async () => {
   const bridge = new NativeBridge()
   try {

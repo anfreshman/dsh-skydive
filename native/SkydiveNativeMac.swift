@@ -799,10 +799,10 @@ private func keyCodeForName(_ raw: String) -> CGKeyCode? {
     let map: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
         "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
-        "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "plus": 24, "+": 24, "9": 25, "7": 26,
-        "-": 27, "minus": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
-        "enter": 36, "return": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
-        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
+        "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "equal": 24, "equals": 24, "plus": 24, "+": 24, "9": 25, "7": 26,
+        "-": 27, "minus": 27, "8": 28, "0": 29, "]": 30, "bracketright": 30, "rbracket": 30, "o": 31, "u": 32, "[": 33, "bracketleft": 33, "lbracket": 33, "i": 34, "p": 35,
+        "enter": 36, "return": 36, "l": 37, "j": 38, "'": 39, "quote": 39, "apostrophe": 39, "k": 40, ";": 41, "semicolon": 41, "\\": 42, "backslash": 42,
+        ",": 43, "comma": 43, "/": 44, "slash": 44, "n": 45, "m": 46, ".": 47, "period": 47, "dot": 47, "tab": 48, "space": 49, "`": 50, "grave": 50, "backtick": 50, "tilde": 50, "oem_3": 50,
         "backspace": 51, "bs": 51, "esc": 53, "escape": 53,
         "cmd": 55, "command": 55, "meta": 55, "win": 55, "super": 55,
         "shift": 56, "capslock": 57, "alt": 58, "opt": 58, "option": 58, "ctrl": 59, "control": 59,
@@ -1348,8 +1348,7 @@ private func handleAction(_ req: [String: Any]) -> [String: Any] {
             postTagged(ev)
         }
     case "type_delta":
-        let txt = getString(req, "text")
-        if !txt.isEmpty { sendTextRobust(txt, pressEnter: false, settleUs: 40_000) }
+        return ["ok": false, "error": "atomic_paste_preferred", "ms": Double(nowMs() - t0)]
     case "type":
         let txt = getString(req, "text")
         let pressEnter = getBool(req, "enter", false)
