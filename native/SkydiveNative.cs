@@ -243,6 +243,8 @@ namespace SkydiveNative
         [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+        [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+        private const uint MAPVK_VK_TO_VSC = 0;
         [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
         [DllImport("imm32.dll")] private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
@@ -3475,6 +3477,21 @@ namespace SkydiveNative
             }
         }
 
+        private static INPUT MakeKeyInput(ushort vk, bool keyUp)
+        {
+            var inp = new INPUT();
+            inp.type = INPUT_KEYBOARD;
+            inp.u.ki.wVk = vk;
+            // Populate real PS/2 Set-1 hardware scan code so DirectInput / RawInput / Unity / Unreal / SDL
+            // games and remote desktops recognize injected keys instead of dropping wScan=0 events.
+            inp.u.ki.wScan = (ushort)(MapVirtualKey(vk, MAPVK_VK_TO_VSC) & 0xFF);
+            uint flags = ExtendedKeys.Contains(vk) ? KEYEVENTF_EXTENDEDKEY : 0u;
+            if (keyUp) flags |= KEYEVENTF_KEYUP;
+            inp.u.ki.dwFlags = flags;
+            inp.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+            return inp;
+        }
+
         private static void SendKeyCombo(string combo)
         {
             string normalizedCombo = (combo ?? "").Trim();
@@ -3503,57 +3520,39 @@ namespace SkydiveNative
             }
             if (vks.Count == 0) return;
 
+            int cbSize = Marshal.SizeOf(typeof(INPUT));
             if (vks.Count == 1)
             {
-                var single = new INPUT[2];
-                single[0].type = INPUT_KEYBOARD;
-                single[0].u.ki.wVk = vks[0];
-                if (ExtendedKeys.Contains(vks[0])) single[0].u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-                single[0].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                single[1].type = INPUT_KEYBOARD;
-                single[1].u.ki.wVk = vks[0];
-                single[1].u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(vks[0]) ? KEYEVENTF_EXTENDEDKEY : 0u);
-                single[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                SendInput(2, single, Marshal.SizeOf(typeof(INPUT)));
+                // Separate key-down and key-up with a 28ms hold (~1.7 frames at 60fps) so frame-polled
+                // game engines (Unity/Unreal/DirectInput/XNA) reliably sample the key press.
+                SendInput(1, new[] { MakeKeyInput(vks[0], false) }, cbSize);
+                Thread.Sleep(28);
+                SendInput(1, new[] { MakeKeyInput(vks[0], true) }, cbSize);
                 return;
             }
 
-            // Multi-key combo: press modifiers first, pause 6ms so Chromium/Electron/WinUI3 register modifier state,
-            // press & release main key, then release modifiers cleanly.
+            // Multi-key combo: press modifiers first, pause 8ms so Chromium/Electron/WinUI3/games register
+            // modifier state, press & hold main key 18ms, then release modifiers cleanly.
             var modsDown = new INPUT[vks.Count - 1];
             for (int i = 0; i < vks.Count - 1; i++)
             {
-                modsDown[i].type = INPUT_KEYBOARD;
-                modsDown[i].u.ki.wVk = vks[i];
-                if (ExtendedKeys.Contains(vks[i])) modsDown[i].u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-                modsDown[i].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                modsDown[i] = MakeKeyInput(vks[i], false);
             }
-            SendInput((uint)modsDown.Length, modsDown, Marshal.SizeOf(typeof(INPUT)));
-            Thread.Sleep(6);
+            SendInput((uint)modsDown.Length, modsDown, cbSize);
+            Thread.Sleep(8);
 
             ushort mainVk = vks[vks.Count - 1];
-            var mainTap = new INPUT[2];
-            mainTap[0].type = INPUT_KEYBOARD;
-            mainTap[0].u.ki.wVk = mainVk;
-            if (ExtendedKeys.Contains(mainVk)) mainTap[0].u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-            mainTap[0].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-            mainTap[1].type = INPUT_KEYBOARD;
-            mainTap[1].u.ki.wVk = mainVk;
-            mainTap[1].u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(mainVk) ? KEYEVENTF_EXTENDEDKEY : 0u);
-            mainTap[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-            SendInput(2, mainTap, Marshal.SizeOf(typeof(INPUT)));
-            Thread.Sleep(6);
+            SendInput(1, new[] { MakeKeyInput(mainVk, false) }, cbSize);
+            Thread.Sleep(18);
+            SendInput(1, new[] { MakeKeyInput(mainVk, true) }, cbSize);
+            Thread.Sleep(8);
 
             var modsUp = new INPUT[vks.Count - 1];
             for (int i = 0; i < vks.Count - 1; i++)
             {
-                ushort mv = vks[vks.Count - 2 - i];
-                modsUp[i].type = INPUT_KEYBOARD;
-                modsUp[i].u.ki.wVk = mv;
-                modsUp[i].u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(mv) ? KEYEVENTF_EXTENDEDKEY : 0u);
-                modsUp[i].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
+                modsUp[i] = MakeKeyInput(vks[vks.Count - 2 - i], true);
             }
-            SendInput((uint)modsUp.Length, modsUp, Marshal.SizeOf(typeof(INPUT)));
+            SendInput((uint)modsUp.Length, modsUp, cbSize);
         }
 
         private static ImageCodecInfo FindJpegCodec()

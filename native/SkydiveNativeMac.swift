@@ -849,7 +849,7 @@ private func sendKeyCombo(_ combo: String) {
         down.flags = flags
         postTagged(down)
     }
-    usleep(12_000)
+    usleep(25_000)
     if let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
         up.flags = flags
         postTagged(up)
