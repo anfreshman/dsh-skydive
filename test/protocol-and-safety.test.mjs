@@ -392,3 +392,30 @@ test('Multi-window OPEN_WINDOWS formatting and sw W<id> atomic window switch DSL
   assert.match(line, /OPEN_WINDOWS: \[W1\*\] chrome "GitHub Repo" \| \[W2\]\[MIN\] chrome "Inventory Dashboard"/)
   assert.equal(assessActionRisk({ a: 'switch_window', winId: 2 }, {}).safe, true)
 })
+
+test('V4 DSL primitives: key_hold (`hold <key> [ms]`) and atomic element typing (`t #id <text>` / `te #id <text>`)', () => {
+  assert.deepEqual(parseCommandLine('hold space 450'), { a: 'key_hold', k: 'space', ms: 450 })
+  assert.deepEqual(parseCommandLine('hold d'), { a: 'key_hold', k: 'd', ms: 400 })
+  assert.deepEqual(parseCommandLine('kh shift+w 9999'), { a: 'key_hold', k: 'shift+w', ms: 3000 })
+  assert.deepEqual(parseCommandLine('hold a 10'), { a: 'key_hold', k: 'a', ms: 50 })
+  assert.equal(formatActionShort({ a: 'key_hold', k: 'space', ms: 450 }), 'key_hold(space,450ms)')
+
+  assert.deepEqual(parseCommandLine('t #4 Skydive-V4'), { a: 'type', elId: 4, t: 'Skydive-V4', enter: false })
+  assert.deepEqual(parseCommandLine('te #12 架构师'), { a: 'type', elId: 12, t: '架构师', enter: true })
+  // Plain hashtags or bare `#123` without trailing text remain ordinary typed text
+  assert.deepEqual(parseCommandLine('t #hashtag hello'), { a: 'type', t: '#hashtag hello', enter: false })
+  assert.deepEqual(parseCommandLine('t #123'), { a: 'type', t: '#123', enter: false })
+  assert.equal(formatActionShort({ a: 'type', elId: 4, t: 'Alice', enter: false }), 'type(#4,"Alice")')
+
+  // Streaming parser must NOT emit partial delta chunks for `t #4 ...` (requires atomic focus+type)
+  const deltas = []
+  const actions = []
+  const parser = new StreamingActionParser({
+    onTypeDelta: (d) => deltas.push(d),
+    onAction: (a) => actions.push(a),
+    canStreamType: () => true,
+  })
+  parser.push('t #4 Alice\n')
+  assert.deepEqual(deltas, [])
+  assert.deepEqual(actions, [{ a: 'type', elId: 4, t: 'Alice', enter: false }])
+})

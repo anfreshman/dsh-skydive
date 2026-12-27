@@ -939,6 +939,105 @@ test('Semantic UIA progress allows repeated valid clicks at same coord and OSCIL
   await engine.dispose()
 })
 
+test('V4 upgrades: pre-click expectedName guard, intra-batch FG guard, atomic t #id / hold, and diffBox 1:1 inset', async () => {
+  // 1) Pre-click UIA target verification passes expectedName on explicit #id and holds batch on target_mismatch
+  const sent1 = []
+  const nat1 = new FakeNative([
+    { hammingDiff: 0, changedPixels: 0, hash: 'v1', foreground: { process: 'chrome', title: 'Shift', handle: '777' }, elements: [{ id: 1, r: 'Button', n: 'Save Draft', x: 200, y: 200 }] },
+    { hammingDiff: 10, changedPixels: 200, hash: 'v2', foreground: { process: 'chrome', title: 'Shift', handle: '777' }, elements: [{ id: 1, r: 'Button', n: 'Save Draft', x: 200, y: 260 }] },
+  ])
+  nat1.act = async (p) => {
+    sent1.push(p)
+    if (p.action === 'click' && p.expectedName === 'Save Draft' && p.y === 200) {
+      return { ok: false, error: 'target_mismatch', expectedName: 'Save Draft', actualName: 'Delete Everything' }
+    }
+    return { ok: true, action: p.action }
+  }
+  const host1 = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c #1\nt LEAKED\n' }],
+      [{ type: 'text-delta', text: 'done held cleanly\n' }],
+    ],
+  })
+  const eng1 = new SkydiveEngine(host1.ctx, { native: nat1 })
+  const snap1 = await eng1.runToCompletion('点击保存', { maxSteps: 3, verifyBeforeDone: false })
+  assert.equal(snap1.status, 'completed')
+  assert.equal(sent1.some((p) => p.action === 'click' && p.expectedName === 'Save Draft'), true)
+  assert.equal(sent1.some((p) => p.action === 'type'), false)
+  const step2Prompt1 = host1.llmCalls[1]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step2Prompt1, /TARGET_MISMATCH/)
+  await eng1.dispose()
+
+  // 2) Intra-batch FG guard attaches expectedFgHandle after non-switching click, but relaxes after ctrl+s
+  const sent2 = []
+  const nat2 = new FakeNative([
+    { hammingDiff: 0, changedPixels: 0, hash: 'b1', foreground: { process: 'app', title: 'Doc', handle: '888' }, elements: [{ id: 1, r: 'Button', n: 'Unlock', x: 100, y: 100 }] },
+    { hammingDiff: 12, changedPixels: 300, hash: 'b2', foreground: { process: 'app', title: 'Doc', handle: '888' }, elements: [{ id: 1, r: 'Edit', n: 'Name', x: 100, y: 200 }] },
+  ])
+  nat2.act = async (p) => {
+    sent2.push(p)
+    if (p.action === 'type' && p.text === 'BLOCK_ME' && p.expectedFgHandle === '888') {
+      return { ok: false, error: 'fg_window_changed', expectedFgHandle: '888', actualFgHandle: '999' }
+    }
+    return { ok: true, action: p.action }
+  }
+  const host2 = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c #1\nt BLOCK_ME\n' }],
+      [{ type: 'text-delta', text: 'k ctrl+s\nt report.txt\n' }],
+      [{ type: 'text-delta', text: 'done ok\n' }],
+    ],
+  })
+  const eng2 = new SkydiveEngine(host2.ctx, { native: nat2, config: { clickToTypeSettleMs: 0, verifyBeforeDone: false } })
+  const snap2 = await eng2.runToCompletion('批内窗口保护测试', { maxSteps: 4 })
+  assert.equal(snap2.history.some((h) => h.kind === 'batch_held' && h.error === 'fg_window_changed'), true)
+  const afterCtrlS = sent2.find((p) => p.action === 'type' && p.text === 'report.txt')
+  assert.ok(afterCtrlS, 'typing after ctrl+s must run')
+  assert.equal(afterCtrlS.expectedFgHandle, undefined, 'ctrl+s intentionally opens Save dialog so batch FG guard must relax')
+  await eng2.dispose()
+
+  // 3) Atomic `t #id` (click with expectedName + type), `hold`, and post-click diffBox zoom inset
+  const sent3 = []
+  const capOpts3 = []
+  let capIdx3 = 0
+  const nat3 = new FakeNative([])
+  nat3.capture = async (opts) => {
+    capOpts3.push(opts)
+    capIdx3++
+    return {
+      ok: true, frameGen: capIdx3, hash: `h${capIdx3}`, hammingDiff: capIdx3 > 1 ? 8 : 0, changedPixels: capIdx3 > 1 ? 60 : 0,
+      diffBox: capIdx3 > 1 ? [800, 820, 920, 900] : null,
+      hasZoom: Boolean(opts?.includeZoom),
+      zoomCenter: opts?.zoomCenter === 'diff' ? { x: 860, y: 860, source: 'diff' } : { x: 100, y: 100, source: 'cursor' },
+      width: 1280, height: 720, bytes: 100, jpegBase64: Buffer.from('f').toString('base64'),
+      cursor: { x: 100, y: 100 }, foreground: { process: 'chrome', title: 'Form', handle: '321' },
+      elements: [
+        { id: 1, r: 'Button', n: 'Reveal', x: 100, y: 100 },
+        { id: 2, r: 'Edit', n: 'Code', x: 100, y: 200 },
+      ],
+      captureTs: Date.now(),
+    }
+  }
+  nat3.act = async (p) => { sent3.push(p); return { ok: true, action: p.action } }
+  const host3 = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c #1\n' }],
+      [{ type: 'text-delta', text: 't #2 Q7M2\nhold space 500\n' }],
+      [{ type: 'text-delta', text: 'done ok\n' }],
+    ],
+  })
+  const eng3 = new SkydiveEngine(host3.ctx, { native: nat3, config: { clickToTypeSettleMs: 0, postActionSettleMs: 0, maxSettleWaitMs: 20, verifyBeforeDone: false } })
+  await eng3.runToCompletion('点击并原子输入与长按', { maxSteps: 4 })
+  assert.equal(capOpts3[0].includeZoom, false)
+  assert.equal(capOpts3.some((o) => o.includeZoom && o.zoomCenter === 'diff'), true)
+  const step2Prompt3 = host3.llmCalls[1]?.messages?.[0]?.content?.find((b) => b.type === 'text')?.text || ''
+  assert.match(step2Prompt3, /zoom=1:1_DIFF_INSET\(@860,860\)/)
+  assert.equal(sent3.some((p) => p.action === 'click' && p.expectedName === 'Code'), true)
+  assert.equal(sent3.some((p) => p.action === 'type' && p.text === 'Q7M2'), true)
+  assert.equal(sent3.some((p) => p.action === 'key_hold' && p.combo === 'space' && p.ms === 500), true)
+  await eng3.dispose()
+})
+
 test('Live Windows native daemon smoke test (compile + ping + capture)', { skip: process.platform !== 'win32' }, async () => {
   const b = ensureNativeBinary()
   assert.match(b.exePath, /SkydiveNative(-[a-f0-9]+)?\.exe$/)
