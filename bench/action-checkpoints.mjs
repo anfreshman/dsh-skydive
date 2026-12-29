@@ -32,7 +32,7 @@ const afterSubmit = [
 ]
 
 class MockDesktop extends EventEmitter {
-  constructor(scenario, { failEnterOnce, linkSubmit, coordinateSubmit, slowSubmitMs, ignoreSubmit, overlappingControls }) {
+  constructor(scenario, { failEnterOnce, linkSubmit, coordinateSubmit, slowSubmitMs, ignoreSubmit, overlappingControls, failCheckpointConfirmation }) {
     super()
     this.page = scenario === 'static' ? 'static' : 'start'
     this.failEnterOnce = failEnterOnce
@@ -41,6 +41,8 @@ class MockDesktop extends EventEmitter {
     this.slowSubmitMs = slowSubmitMs || 0
     this.ignoreSubmit = ignoreSubmit
     this.overlappingControls = overlappingControls
+    this.failCheckpointConfirmation = failCheckpointConfirmation
+    this.checkpointSamples = 0
     this.transitionAt = null
     this.submitRequests = 0
     this.values = Object.create(null)
@@ -79,7 +81,7 @@ class MockDesktop extends EventEmitter {
 
   submit() {
     this.submitRequests++
-    if (this.ignoreSubmit) return
+    if (this.ignoreSubmit || this.failCheckpointConfirmation) return
     if (!this.slowSubmitMs) this.enterDetails()
     else if (this.transitionAt === null) this.transitionAt = performance.now() + this.slowSubmitMs
   }
@@ -88,9 +90,15 @@ class MockDesktop extends EventEmitter {
     if (this.transitionAt !== null && performance.now() >= this.transitionAt) this.enterDetails()
   }
 
-  async capture({ includeZoom }) {
+  async capture({ includeZoom, includeCheckpointSignals }) {
     this.updateDisplay()
     this.captures++
+    if (this.failCheckpointConfirmation && includeCheckpointSignals && ++this.checkpointSamples === 2) {
+      this.enterDetails()
+      this.events.push({ kind: 'capture_failed', page: this.page })
+      if (this.failCheckpointConfirmation === 'reject') throw new Error('mock_capture_failure')
+      return { ok: false, error: 'mock_capture_failure' }
+    }
     const changed = this.lastCapture !== this.revision
     this.lastCapture = this.revision
     this.events.push({ kind: 'capture', page: this.page })

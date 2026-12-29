@@ -72,3 +72,17 @@ test('an unchanged screen times out with an unconfirmed transition notice', asyn
   assert.match(result.checkpointFrameNotices[1], /transition result is not yet confirmed/)
   assert.ok(result.captures > result.steps, 'the checkpoint must take local observations before requerying the model')
 })
+
+test('a failed observation discards the earlier frame and captures again before calling the model', async () => {
+  for (const failCheckpointConfirmation of ['error', 'reject']) {
+    const result = await runActionCheckpointCase('checkpoints8', 'dynamic', { failCheckpointConfirmation })
+    const failure = result.events.findIndex(({ kind }) => kind === 'capture_failed')
+    assert.ok(failure > 0)
+    assert.deepEqual(result.events[failure - 1], { kind: 'capture', page: 'start' })
+    assert.deepEqual(result.events[failure + 1], { kind: 'capture', page: 'details' })
+    assert.equal(result.success, true)
+    assert.deepEqual(result.modelPages, ['start', 'details', 'details'])
+    assert.equal(result.staleAfterSubmitModels, 0)
+    assert.match(result.checkpointFrameNotices[1], /transition result is not yet confirmed/)
+  }
+})

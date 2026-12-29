@@ -1521,6 +1521,11 @@ namespace SkydiveNative
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Spinner)
         );
 
+        private static readonly Condition CheckpointUiaCondition = new OrCondition(
+            InteractiveUiaCondition,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ProgressBar)
+        );
+
         private static readonly Condition DialogContainerCondition = new OrCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)
@@ -1717,6 +1722,7 @@ namespace SkydiveNative
             bool includeZoom = GetBool(req, "includeZoom", false);
             bool includeGrid = GetBool(req, "includeGrid", false);
             bool includeSom = GetBool(req, "includeSom", true);
+            bool includeCheckpointSignals = includeUia && GetBool(req, "includeCheckpointSignals", false);
             int uiaMaxNodes = Math.Max(5, Math.Min(80, GetInt(req, "uiaMaxNodes", 48)));
             int uiaBudgetMs = Math.Max(15, Math.Min(250, GetInt(req, "uiaBudgetMs", 55)));
 
@@ -1732,6 +1738,7 @@ namespace SkydiveNative
             var uiaLock = new object();
             var elements = new List<Dictionary<string, object>>();
             var dialogTexts = new List<string>();
+            bool checkpointBusy = false;
             double uiaMs = 0;
 
             Thread uiaThread = null;
@@ -1779,6 +1786,21 @@ namespace SkydiveNative
                         var localDialogs = new List<string>();
                         var hwnds = ResolveUiaTargetWindows(targetHwnd);
                         _hasLastFgWinRect = (targetHwnd != IntPtr.Zero && GetWindowRect(targetHwnd, out _lastFgWinRect));
+
+                        Action<AutomationElement> observeNamedProgress = null;
+                        Action<AutomationElement> observeDialogProgress = null;
+                        if (includeCheckpointSignals)
+                        {
+                            // The worker is the only writer. Publish the hint immediately so a
+                            // later provider call cannot hide it from a capture that reached its join limit.
+                            Action<AutomationElement, bool> observeProgress = (progress, isDialog) =>
+                            {
+                                if (checkpointBusy || !IsCheckpointLoadingProgress(progress, targetBounds, isDialog)) return;
+                                lock (uiaLock) { checkpointBusy = true; }
+                            };
+                            observeNamedProgress = progress => observeProgress(progress, false);
+                            observeDialogProgress = progress => observeProgress(progress, true);
+                        }
 
                         Action publishUiaSnapshot = () =>
                         {
@@ -1833,7 +1855,9 @@ namespace SkydiveNative
                                 var rootEl = AutomationElement.FromHandle(hwnds[i]);
                                 if (rootEl != null)
                                 {
-                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, true, isTinyPopup);
+                                    var observeProgress = includeCheckpointSignals && (isCommonDialog || GetWindow(hwnds[i], GW_OWNER) == targetHwnd)
+                                        ? observeDialogProgress : observeNamedProgress;
+                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, true, isTinyPopup, observeProgress);
                                 }
                             }
                             catch { }
@@ -1857,7 +1881,7 @@ namespace SkydiveNative
                                 }
                                 if (seed != null && seed != AutomationElement.RootElement)
                                 {
-                                    CollectUiaCachedBfs(seed, targetBounds, localEls, localDialogs, Math.Min(20, uiaMaxNodes), swUia, Math.Min(uiaBudgetMs, (int)swUia.ElapsedMilliseconds + 26), false, true);
+                                    CollectUiaCachedBfs(seed, targetBounds, localEls, localDialogs, Math.Min(20, uiaMaxNodes), swUia, Math.Min(uiaBudgetMs, (int)swUia.ElapsedMilliseconds + 26), false, true, observeNamedProgress);
                                 }
                             }
                             catch { }
@@ -1883,7 +1907,9 @@ namespace SkydiveNative
                                 var rootEl = AutomationElement.FromHandle(targetHwnd);
                                 if (rootEl != null)
                                 {
-                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, fgIsCommonDialog, isTinyNonFileWindow);
+                                    var observeProgress = includeCheckpointSignals && (fgIsCommonDialog || GetWindow(targetHwnd, GW_OWNER) != IntPtr.Zero)
+                                        ? observeDialogProgress : observeNamedProgress;
+                                    CollectUiaElementsFast(rootEl, targetBounds, localEls, localDialogs, uiaMaxNodes, swUia, uiaBudgetMs, fgIsCommonDialog, isTinyNonFileWindow, observeProgress);
                                 }
                             }
                             catch { }
@@ -1912,6 +1938,7 @@ namespace SkydiveNative
             int[] diffBox = null;
             List<Dictionary<string, object>> elementsSnap;
             List<string> dialogSnap;
+            bool checkpointBusySnap;
             Bitmap resized;
             Bitmap zoomPatch;
             CaptureFrameAndOptionalZoom(bounds, maxWidth, includeZoom, cursorNormX, cursorNormY, out resized, out zoomPatch);
@@ -1930,6 +1957,7 @@ namespace SkydiveNative
                 {
                     elementsSnap = new List<Dictionary<string, object>>(elements);
                     dialogSnap = new List<string>(dialogTexts);
+                    checkpointBusySnap = checkpointBusy;
                 }
 
                 if (includeGrid)
@@ -1966,7 +1994,7 @@ namespace SkydiveNative
                 try { GetWindowThreadProcessId(fgHwnd, out fgPid); } catch { }
             }
 
-            return new Dictionary<string, object>
+            var response = new Dictionary<string, object>
             {
                 { "ok", true },
                 { "frameGen", _currentFrameGen },
@@ -2020,6 +2048,32 @@ namespace SkydiveNative
                     }
                 }
             };
+            if (checkpointBusySnap) response["busy"] = true;
+            return response;
+        }
+
+        private static bool IsCheckpointLoadingProgress(AutomationElement el, Rectangle monitorBounds, bool isDialog)
+        {
+            var info = el.Cached;
+            if (info.IsOffscreen) return false;
+            var rect = info.BoundingRectangle;
+            if (rect.IsEmpty || !(rect.Width >= 8 && rect.Height >= 8) ||
+                double.IsInfinity(rect.Width) || double.IsInfinity(rect.Height) ||
+                !(rect.Right > monitorBounds.Left && rect.Left < monitorBounds.Right &&
+                    rect.Bottom > monitorBounds.Top && rect.Top < monitorBounds.Bottom)) return false;
+
+            // ProgressBar can also mean a persistent meter. Restrict unnamed indicators
+            // to dialogs and require that the provider does not expose a numeric range.
+            if (!isDialog)
+            {
+                string name = (info.Name ?? "").Trim().TrimEnd('.', '…', '。', '!', '！').Trim();
+                if (!string.Equals(name, "loading", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(name, "please wait", StringComparison.OrdinalIgnoreCase) &&
+                    name != "加载中" && name != "正在加载" && name != "请稍候" && name != "请稍等") return false;
+            }
+
+            object hasRange = el.GetCachedPropertyValue(AutomationElement.IsRangeValuePatternAvailableProperty, true);
+            return hasRange is bool && !(bool)hasRange;
         }
 
         private static void TryAddCachedElement(
@@ -2141,7 +2195,7 @@ namespace SkydiveNative
             output.Add(item);
         }
 
-        private static void AddStatePropertiesToCache(CacheRequest cr)
+        private static void AddStatePropertiesToCache(CacheRequest cr, bool includeCheckpointSignals)
         {
             cr.Add(AutomationElement.NameProperty);
             cr.Add(AutomationElement.ControlTypeProperty);
@@ -2153,6 +2207,7 @@ namespace SkydiveNative
             cr.Add(TogglePattern.ToggleStateProperty);
             cr.Add(SelectionItemPattern.IsSelectedProperty);
             cr.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
+            if (includeCheckpointSignals) cr.Add(AutomationElement.IsRangeValuePatternAvailableProperty);
         }
 
         private static void CollectUiaCachedBfs(
@@ -2164,12 +2219,13 @@ namespace SkydiveNative
             Stopwatch sw,
             int budgetMs,
             bool isOwnedPopup,
-            bool collectDialogTexts)
+            bool collectDialogTexts,
+            Action<AutomationElement> observeProgress)
         {
             var cr = new CacheRequest();
             cr.TreeScope = TreeScope.Element | TreeScope.Children;
             cr.TreeFilter = Automation.ControlViewCondition;
-            AddStatePropertiesToCache(cr);
+            AddStatePropertiesToCache(cr, observeProgress != null);
 
             var queue = new Queue<AutomationElement>();
             queue.Enqueue(root);
@@ -2201,6 +2257,11 @@ namespace SkydiveNative
                     {
                         var child = children[i];
                         var info = child.Cached;
+                        if (observeProgress != null && info.ControlType == ControlType.ProgressBar)
+                        {
+                            observeProgress(child);
+                            continue;
+                        }
                         TryAddCachedElement(child, monitorBounds, output, dialogTexts, isOwnedPopup, collectDialogTexts);
                         // 跳过已离屏、已禁用或零尺寸/屏幕外容器子树（避免 Chromium/Electron 隐藏后台标签页泄出幽灵控件）
                         var cRect = info.BoundingRectangle;
@@ -2238,13 +2299,14 @@ namespace SkydiveNative
             Stopwatch sw,
             int budgetMs,
             bool isOwnedPopup,
-            bool useDescendantsFindAll)
+            bool useDescendantsFindAll,
+            Action<AutomationElement> observeProgress)
         {
             if (useDescendantsFindAll)
             {
                 var cr = new CacheRequest();
                 cr.TreeScope = TreeScope.Element;
-                AddStatePropertiesToCache(cr);
+                AddStatePropertiesToCache(cr, observeProgress != null);
 
                 if (isOwnedPopup && dialogTexts.Count < 6)
                 {
@@ -2280,7 +2342,7 @@ namespace SkydiveNative
                 {
                     using (cr.Activate())
                     {
-                        found = root.FindAll(TreeScope.Descendants, InteractiveUiaCondition);
+                        found = root.FindAll(TreeScope.Descendants, observeProgress == null ? InteractiveUiaCondition : CheckpointUiaCondition);
                     }
                 }
                 catch { found = null; }
@@ -2293,7 +2355,13 @@ namespace SkydiveNative
                         if (sw.ElapsedMilliseconds >= budgetMs) break;
                         try
                         {
-                            TryAddCachedElement(found[i], monitorBounds, output, dialogTexts, isOwnedPopup, false);
+                            var el = found[i];
+                            if (observeProgress != null && el.Cached.ControlType == ControlType.ProgressBar)
+                            {
+                                observeProgress(el);
+                                continue;
+                            }
+                            TryAddCachedElement(el, monitorBounds, output, dialogTexts, isOwnedPopup, false);
                         }
                         catch { }
                     }
@@ -2302,7 +2370,7 @@ namespace SkydiveNative
             }
 
             // 大窗口 / Chromium 主窗：预算严格可控的单次批量 Cached-Children BFS
-            CollectUiaCachedBfs(root, monitorBounds, output, dialogTexts, maxNodes, sw, budgetMs, isOwnedPopup, isOwnedPopup);
+            CollectUiaCachedBfs(root, monitorBounds, output, dialogTexts, maxNodes, sw, budgetMs, isOwnedPopup, isOwnedPopup, observeProgress);
             if (output.Count == 0 && sw.ElapsedMilliseconds < budgetMs)
             {
                 CollectUiaElements(root, monitorBounds, output, maxNodes, sw, budgetMs, isOwnedPopup);
