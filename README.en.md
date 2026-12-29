@@ -92,6 +92,8 @@ After linking locally, run `pnpm install` once inside your DSH profile directory
 
 ## 🚀 Usage
 
+The advanced settings include an opt-in action checkpoint experiment. It keeps batching on static screens and captures a fresh frame after recognized transitions such as navigation and scrolling. See the [experiment notes and offline benchmark](docs/action-checkpoints.md).
+
 - **Wake the Voice Desktop Pet**: click **`⚡ Skydive`** in the bottom-left sidebar footer (or click **`🎤语音操控`** on the `dsh-soul-fish` corner pet if installed — both share coordinates and hand off automatically without overlapping).
 - **Talk Naturally**: speak your full task directly — no trigger words required. Interrupt at any moment by speaking a real instruction, moving the mouse, or pressing **`Esc` / `Ctrl+Shift+Space`**.
 - **Desktop Pet Controls**:
