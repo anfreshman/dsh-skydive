@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+import vm from 'node:vm'
+
+// Exercise the actual VAD and WAV encoder without booting the UI or audio devices.
+const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
+function fragment(from, to) {
+  const start = source.indexOf(from)
+  const end = source.indexOf(to, start)
+  assert.ok(start >= 0 && end > start, 'Missing client fragment ' + from)
+  return source.slice(start, end)
+}
+const encoder = fragment('function encodePcm16Wav(', 'function downsampleTo16k(')
+const controller = fragment('const voiceController = (() => {', 'const STATUS_META =')
+  .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
+
+async function fixture(enabled) {
+  const calls = []
+  const node = { connect() {}, disconnect() {} }
+  const stream = { getTracks: () => [] }
+  const sandbox = {
+    API: '/skydive',
+    navigator: { mediaDevices: { getUserMedia: async () => stream } },
+    window: {
+      crypto: globalThis.crypto,
+      AudioContext: class {
+        createMediaStreamSource() { return node }
+        createScriptProcessor() { return node }
+        close() {}
+      },
+    },
+    crypto: globalThis.crypto,
+    async fetch(path, options) {
+      const url = new URL(path, 'http://fixture.invalid')
+      calls.push({
+        method: options.method, path: url.pathname, phase: url.searchParams.get('phase'),
+        turn: url.searchParams.get('turn'), body: options.body,
+      })
+      return { ok: true, json: async () => ({ ok: true, warmed: true, intent: 'ignore' }) }
+    },
+  }
+  const voice = vm.runInNewContext([encoder, controller, 'voiceController'].join('\n'), sandbox)
+  if (enabled) voice.setTurnPrefetch(true)
+  assert.equal((await voice.start()).ok, true)
+  const silence = new Int16Array(320)
+  // Let the filter settle before the first silent frame so the count is exact.
+  const tone = Int16Array.from(silence, (_, i) => i < 240 ? 6000 * Math.sin(i * Math.PI / 16) : 0)
+  const feed = (frame, n) => { for (let i = 0; i < n; i++) sandbox.feed(frame) }
+  const pause = n => feed(silence, n)
+  const speak = n => feed(tone, n)
+  pause(24)
+  speak(12)
+  assert.equal(voice.getState().speaking, true)
+  return { calls, voice, pause, speak }
+}
+
+function warmup(call, phase, turn = call.turn) {
+  assert.equal(call.method, 'POST')
+  assert.equal(call.path, '/skydive/voice/warmup')
+  assert.equal(call.phase, phase)
+  assert.equal(call.turn, turn)
+  if (phase) assert.ok(turn)
+  assert.equal(call.body, undefined)
+  return turn
+}
+
+function utterance(call, turn, frameCount) {
+  assert.equal(call.method, 'POST')
+  assert.equal(call.path, '/skydive/voice/utterance')
+  assert.equal(call.turn, turn)
+  const wav = Buffer.from(call.body)
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE')
+  assert.equal(wav.readUInt32LE(24), 16000)
+  assert.equal(wav.readUInt32LE(40), frameCount * 640)
+  assert.equal(wav.length, 44 + frameCount * 640)
+}
+
+// 15 pre-roll frames include onset and the remaining five follow it.
+const phraseFrames = 20
+
+test('default VAD warms at onset and posts a plain WAV after 24 silent frames', async () => {
+  const { calls, pause } = await fixture(false)
+  assert.equal(calls.length, 1)
+  warmup(calls[0], null, null)
+  pause(23)
+  assert.equal(calls.length, 1)
+  pause(1)
+  assert.equal(calls.length, 2)
+  utterance(calls[1], null, phraseFrames + 24)
+})
+
+test('tail prefetch keeps the full hangover and binds the WAV to the 15th silent frame', async () => {
+  const { calls, pause } = await fixture(true)
+  pause(14)
+  assert.equal(calls.length, 0)
+  pause(1)
+  assert.equal(calls.length, 1)
+  const turn = warmup(calls[0], 'tail')
+  pause(8)
+  assert.equal(calls.length, 1)
+  pause(1)
+  assert.equal(calls.length, 2)
+  utterance(calls[1], turn, phraseFrames + 24)
+})
+
+test('resumed speech cancels the first tail, binds a different turn and submits both clauses once', async () => {
+  const { calls, pause, speak } = await fixture(true)
+  pause(17)
+  const first = warmup(calls[0], 'tail')
+  speak(8)
+  assert.equal(calls.length, 2)
+  warmup(calls[1], 'cancel', first)
+  pause(15)
+  const second = warmup(calls[2], 'tail')
+  assert.notEqual(first, second)
+  pause(9)
+  assert.equal(calls.length, 4)
+  utterance(calls[3], second, phraseFrames + 17 + 8 + 24)
+})
+
+test('stopping the microphone cancels the tail once and discards the pending WAV', async () => {
+  const { calls, pause, voice } = await fixture(true)
+  pause(15)
+  const turn = warmup(calls[0], 'tail')
+  voice.stop()
+  voice.stop()
+  assert.equal(voice.getState().listening, false)
+  assert.equal(voice.flushNow(), false)
+  assert.equal(calls.length, 2)
+  warmup(calls[1], 'cancel', turn)
+})
+
+for (const frames of [6, 15]) {
+  test('manual flush after ' + frames + ' silent frames submits one WAV with any available tail', async () => {
+    const { calls, pause, voice } = await fixture(true)
+    pause(frames)
+    const turn = frames === 15 ? warmup(calls[0], 'tail') : null
+    assert.equal(voice.flushNow(), true)
+    assert.equal(voice.flushNow(), false)
+    voice.stop()
+    assert.equal(calls.length, turn ? 2 : 1)
+    utterance(calls.at(-1), turn, phraseFrames + frames)
+  })
+}

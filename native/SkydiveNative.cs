@@ -1141,6 +1141,30 @@ namespace SkydiveNative
             }
         }
 
+        // Sample every displayed color byte at capture resolution. Ignore row
+        // padding and alpha. This is a change detector, with no security claim.
+        private static string ComputeVoiceSignature(Bitmap bmp)
+        {
+            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                byte[] row = new byte[bmp.Width * 3];
+                ulong signature = 14695981039346656037UL;
+                unchecked
+                {
+                    for (int y = 0; y < bmp.Height; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
+                        for (int x = 0; x < row.Length; x++)
+                            signature = (signature ^ row[x]) * 1099511628211UL;
+                    }
+                }
+                return bmp.Width + "x" + bmp.Height + ":" + signature.ToString("x16");
+            }
+            finally { bmp.UnlockBits(data); }
+        }
+
         private static ulong ComputeRegionDHash(Bitmap source, Rectangle region)
         {
             if (source == null) return 0;
@@ -1489,14 +1513,19 @@ namespace SkydiveNative
             IntPtr fgHwnd;
             string fgTitle, fgProc;
             Screen screen = ResolveTargetScreen(out fgHwnd, out fgTitle, out fgProc);
+            int voiceWidth = GetInt(req, "voiceWidth", 0);
+            if (voiceWidth > 0 && (voiceWidth > 1920 || IsSecureDesktopActive() || IsWindowElevatedAboveUs(fgHwnd)))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "voice_probe_unavailable" } };
+            string voiceSignature = null;
             ulong dhash;
-            using (var small = CaptureScaledGdi(screen.Bounds, 64))
+            using (var bitmap = CaptureScaledGdi(screen.Bounds, voiceWidth > 0 ? voiceWidth : 64))
             {
-                dhash = ComputeDHash(small);
+                dhash = ComputeDHash(bitmap);
+                if (voiceWidth > 0) voiceSignature = ComputeVoiceSignature(bitmap);
             }
             int diff = _hasLastDHash ? HammingDistance(_lastDHash, dhash) : 64;
             sw.Stop();
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 { "ok", true },
                 { "hash", dhash.ToString("x16") },
@@ -1504,6 +1533,14 @@ namespace SkydiveNative
                 { "frameGen", _currentFrameGen },
                 { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
             };
+            if (voiceWidth > 0)
+            {
+                if (GetForegroundWindow() != fgHwnd || IsSecureDesktopActive())
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "voice_probe_changed" } };
+                result["foregroundHandle"] = fgHwnd.ToInt64().ToString();
+                result["voiceSignature"] = voiceSignature;
+            }
+            return result;
         }
 
         private static readonly Condition InteractiveUiaCondition = new OrCondition(
@@ -1723,6 +1760,7 @@ namespace SkydiveNative
             bool includeGrid = GetBool(req, "includeGrid", false);
             bool includeSom = GetBool(req, "includeSom", true);
             bool includeCheckpointSignals = includeUia && GetBool(req, "includeCheckpointSignals", false);
+            bool includeVoiceSignature = GetBool(req, "includeVoiceSignature", false);
             int uiaMaxNodes = Math.Max(5, Math.Min(80, GetInt(req, "uiaMaxNodes", 48)));
             int uiaBudgetMs = Math.Max(15, Math.Min(250, GetInt(req, "uiaBudgetMs", 55)));
 
@@ -1934,6 +1972,7 @@ namespace SkydiveNative
             byte[] jpegBytes;
             int outW, outH;
             ulong dhash;
+            string voiceSignature = null;
             int changedPixels = 0;
             int[] diffBox = null;
             List<Dictionary<string, object>> elementsSnap;
@@ -1948,6 +1987,7 @@ namespace SkydiveNative
                 outW = resized.Width;
                 outH = resized.Height;
                 dhash = ComputeDHash(resized);
+                if (includeVoiceSignature) voiceSignature = ComputeVoiceSignature(resized);
                 ComputePixelDiff(resized, out changedPixels, out diffBox);
                 RememberCaptureForegroundSignature(bounds, resized, fgHwnd, maxWidth);
 
@@ -2049,6 +2089,8 @@ namespace SkydiveNative
                 }
             };
             if (checkpointBusySnap) response["busy"] = true;
+            if (includeVoiceSignature && GetForegroundWindow() == fgHwnd)
+                response["voiceSignature"] = voiceSignature;
             return response;
         }
 
