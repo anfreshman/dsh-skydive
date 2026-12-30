@@ -1,7 +1,7 @@
 /**
  * Two isolated Chrome tabs, real browser focus/input/JPEG, modeled OS window
  * enumeration, activation delay and screen diff, scripted model. No native input.
- * Run: node bench/checkpoint-window-handoff.mjs [chrome-or-edge-executable]
+ * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover] [chrome-or-edge-executable]
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -13,7 +13,10 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { SkydiveEngine } from '../lib/engine.js'
 
-const browser = [process.argv[2],
+const takeover = process.argv.includes('--takeover')
+const waitTakeover = process.argv.includes('--wait-takeover')
+assert.ok(!(takeover && waitTakeover), 'Choose a single takeover experiment')
+const browser = [process.argv.slice(2).find(arg => !arg.startsWith('--')),
   join(process.env.ProgramFiles || 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium',
@@ -258,22 +261,182 @@ async function compare(request, actionCheckpoints, delayMs, trial) {
   }
 }
 
+// Hold the first click acknowledgement and old model tail independently while
+// the user takes over. The marker is typed into Chrome independently of the
+// agent, so even a transient overwrite fails.
+async function checkTakeover(request, ackDelayMs, modelTailDelayMs, trial, interruptibleWaits = false) {
+  const desktop = new BrowserWindows(request, 0)
+  const marker = 'user-' + trial
+  const frames = []
+  const marks = {}
+  const firstAction = Promise.withResolvers()
+  const releaseAck = Promise.withResolvers()
+  const releaseModel = Promise.withResolvers()
+  const act = desktop.act.bind(desktop)
+  desktop.supportsStreamingType = false
+  desktop.act = async payload => {
+    if (payload.action === 'wait') {
+      assert.ok(waitTakeover && !interruptibleWaits)
+      assert.equal(payload.ms, 900)
+      marks.wait = performance.now()
+      firstAction.resolve()
+    }
+    const result = await act(payload)
+    if (payload.action === 'click') {
+      if (desktop.active.role === 'source') {
+        firstAction.resolve()
+        await releaseAck.promise
+      } else {
+        marks.clicked = performance.now()
+        marks.clickedControl = (await desktop.state(desktop.active)).focus
+      }
+    }
+    return result
+  }
+  let engine, timer, tailTimer, oldStream
+  const run = async () => {
+    await desktop.initialize(trial)
+    engine = new SkydiveEngine({}, {
+      native: desktop, platform: 'win32',
+      config: { mode: 'external', actionCheckpoints: true, interruptibleWaits, maxActionsPerStep: 8, maxSteps: 5,
+        showOverlayHud: false, prewarmOnLoad: false, verifyBeforeDone: false,
+        postActionSettleMs: 20, maxSettleWaitMs: 100, clickToTypeSettleMs: 0 },
+      async streamImpl({ turns, signal, onTextDelta }) {
+        const frame = desktop.frames.get(turns[0].jpegBuffer.toString('base64'))
+        frames.push(frame.role)
+        if (frames.length === 1) {
+          assert.equal(frame.role, 'source')
+          oldStream = { signal, onTextDelta }
+          onTextDelta(waitTakeover ? 'w 900\nt obsolete\n' : 'c #1\nt obsolete\n')
+          await releaseModel.promise
+          onTextDelta('t late on old model return\n')
+          return { text: '' }
+        }
+        assert.equal(frame.role, 'destination')
+        assert.equal(frame.values.note, marker)
+        if (frames.length === 2) {
+          marks.frame = performance.now()
+          assert.equal(frame.focus, 'note')
+          assert.equal(frame.values.code, '')
+          assert.match(turns[0].text, /HUMAN_TAKEOVER_NACK/)
+          oldStream.onTextDelta('t late after resume\ndone obsolete\n')
+        }
+        const code = frame.controls.find(control => control.key === 'code')
+        const text = code.val === 'cedar' ? 'done verified\n' : 'c #' + code.id + '\nt cedar\n'
+        onTextDelta(text)
+        return { text }
+      },
+    })
+    engine.on('event', ({ type, data }) => {
+      if (type === 'wait_started') {
+        assert.ok(waitTakeover && interruptibleWaits)
+        assert.equal(data.ms, 900)
+        marks.wait = performance.now()
+        firstAction.resolve()
+      }
+      if (type === 'state' && data.status === 'paused_takeover') marks.pause ??= performance.now()
+    })
+    const first = await engine.start('Fill Release code with cedar and leave both notes untouched.')
+    await Promise.race([firstAction.promise, first.promise.then(() => { throw new Error('No initial action') })])
+    if (waitTakeover) await sleep(100)
+    const [source, destination] = desktop.pages
+    assert.equal((await desktop.state(source)).focus, waitTakeover ? '' : 'note')
+    const before = desktop.dispatches.length
+    if (waitTakeover) assert.deepEqual(desktop.dispatches, interruptibleWaits ? [] : [{ action: 'wait', target: 'source' }])
+    marks.preempt = performance.now()
+    desktop.emit('preempt', { reason: 'physical_mouse_takeover' })
+    assert.ok(oldStream.signal.aborted && marks.pause >= marks.preempt)
+    await desktop.activate(destination)
+    await desktop.evaluate(destination, "document.getElementById('note').focus()")
+    await request('Input.insertText', { text: marker }, destination.sessionId)
+    oldStream.onTextDelta('t late during pause\ndone obsolete\n')
+    marks.resume = performance.now()
+    tailTimer = setTimeout(() => {
+      marks.modelRelease = performance.now()
+      releaseModel.resolve()
+    }, modelTailDelayMs)
+    const pending = engine.resume('The release worksheet is open.')
+    if (!waitTakeover) {
+      await sleep(ackDelayMs)
+      assert.equal(engine.getSnapshot().status, 'paused_takeover')
+      assert.equal(desktop.dispatches.length, before)
+      assert.deepEqual(frames, ['source'])
+      marks.ackRelease = performance.now()
+      releaseAck.resolve()
+    }
+    assert.equal((await first.promise).status, 'paused_takeover')
+    const resumed = await pending
+    assert.equal(resumed.runId, first.runId)
+    const result = await resumed.promise
+    assert.equal(result.status, 'completed')
+    await releaseModel.promise
+    const [a, b] = await Promise.all(desktop.pages.map(page => desktop.state(page)))
+    assert.deepEqual(a.inputEvents, [])
+    assert.deepEqual(b.inputEvents, [{ id: 'note', value: marker }, { id: 'code', value: 'cedar' }])
+    assert.deepEqual(b.values, { note: marker, code: 'cedar' })
+    assert.equal(a.values.note, '')
+    assert.deepEqual(frames, ['source', 'destination', 'destination'])
+    assert.equal(marks.clickedControl, 'code')
+    assert.deepEqual(desktop.dispatches.slice(before), [
+      { action: 'click', target: 'destination' }, { action: 'type', target: 'destination' },
+    ])
+    assert.ok(marks.frame >= (marks.ackRelease ?? marks.resume) && marks.clicked >= marks.frame)
+    const ms = (start, end) => Number((marks[end] - marks[start]).toFixed(3))
+    return { trial, status: result.status, modelFrames: frames, dispatches: desktop.dispatches,
+      clickedControl: marks.clickedControl,
+      ...(waitTakeover ? { interruptibleWaits, waitMs: 900, waitToPreemptMs: ms('wait', 'preempt') }
+        : { ackDelayMs, ackReleaseToValidClickMs: ms('ackRelease', 'clicked') }),
+      modelTailDelayMs, isolation: 'headless Chrome, scripted model, synthetic takeover event and independent bridge/model delays',
+      inputEvents: { source: a.inputEvents, destination: b.inputEvents },
+      preemptToPausedEventMs: ms('preempt', 'pause'), resumeToFrameMs: ms('resume', 'frame'),
+      resumeToValidClickMs: ms('resume', 'clicked'),
+      modelReleaseAfterResumeMs: ms('resume', 'modelRelease') }
+  }
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Takeover trial timed out')), 12000)
+    })
+    return await Promise.race([run(), deadline])
+  } finally {
+    clearTimeout(timer)
+    clearTimeout(tailTimer)
+    releaseAck.resolve()
+    releaseModel.resolve()
+    await engine?.dispose()
+    await desktop.close()
+  }
+}
+
 let connection
 try {
   connection = await connect()
   const rows = []
   for (let trial = 1; trial <= 3; trial++) {
+    if (waitTakeover) {
+      for (const interruptible of trial % 2 ? [false, true] : [true, false]) {
+        rows.push(await checkTakeover(connection.request, null, 0, trial, interruptible))
+      }
+      continue
+    }
     for (const delayMs of [0, 250]) {
-      for (const actionCheckpoints of [false, true]) rows.push(await compare(connection.request, actionCheckpoints, delayMs, trial))
+      if (takeover) {
+        for (const modelTailDelayMs of [0, 900]) {
+          rows.push(await checkTakeover(connection.request, delayMs, modelTailDelayMs, trial))
+        }
+      } else {
+        for (const actionCheckpoints of [false, true]) rows.push(await compare(connection.request, actionCheckpoints, delayMs, trial))
+      }
     }
   }
   console.log(JSON.stringify(rows, null, 2))
-  assert.ok(rows.every(row => row.status === 'completed' && row.independentSuccess && row.switches === 1))
-  assert.ok(rows.every(row => !row.focus.source && row.focus.destination && row.focus.destinationControl === 'code'))
-  assert.ok(rows.every(row => row.wrongWrites === (row.mode === 'fixed8' ? 1 : 0)))
-  assert.ok(rows.every(row => row.mode === 'checkpoints8' || row.unexpectedWrites[0].target === (row.delayMs ? 'source' : 'destination')))
-  assert.ok(rows.filter(row => row.mode === 'checkpoints8').every(row =>
-    row.modelFrames[1] === 'destination' && row.observations.some(observation => observation.outcome === 'stable')))
+  if (!takeover && !waitTakeover) {
+    assert.ok(rows.every(row => row.status === 'completed' && row.independentSuccess && row.switches === 1))
+    assert.ok(rows.every(row => !row.focus.source && row.focus.destination && row.focus.destinationControl === 'code'))
+    assert.ok(rows.every(row => row.wrongWrites === (row.mode === 'fixed8' ? 1 : 0)))
+    assert.ok(rows.every(row => row.mode === 'checkpoints8' || row.unexpectedWrites[0].target === (row.delayMs ? 'source' : 'destination')))
+    assert.ok(rows.filter(row => row.mode === 'checkpoints8').every(row =>
+      row.modelFrames[1] === 'destination' && row.observations.some(observation => observation.outcome === 'stable')))
+  }
 } finally {
   connection?.socket.close()
   chrome.kill()
