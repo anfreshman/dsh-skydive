@@ -28,7 +28,10 @@ function frame(view, previous, options = {}) {
   }
 }
 
-async function observe(viewAt, { fastHash, hadEarlierActions = false, checkpointFastProbe = true, platform = 'win32' } = {}) {
+async function observe(viewAt, {
+  fastHash, hadEarlierActions = false, checkpointFastProbe = true,
+  platform = 'win32', signal = new AbortController().signal,
+} = {}) {
   let previous = original
   let start
   const captures = []
@@ -37,7 +40,7 @@ async function observe(viewAt, { fastHash, hadEarlierActions = false, checkpoint
   const native = Object.assign(new EventEmitter(), {
     async dispose() {},
     async capture() {
-      const view = viewAt(elapsed(), captures.length)
+      const view = await viewAt(elapsed(), captures.length)
       captures.push(view.phase)
       const cap = frame(view, previous, { frameGen: captures.length + 1 })
       previous = view
@@ -56,7 +59,7 @@ async function observe(viewAt, { fastHash, hadEarlierActions = false, checkpoint
     start = performance.now()
     const result = await engine._observeCheckpointFrame({
       mode: 'external', postActionSettleMs: 20, checkpointMaxWaitMs: 650, checkpointFastProbe,
-    }, new AbortController().signal, { before: frame(original, original), includeZoom: false, hadEarlierActions })
+    }, signal, { before: frame(original, original), includeZoom: false, hadEarlierActions })
     return { result, captures, probes }
   } finally {
     await engine.dispose()
@@ -99,6 +102,60 @@ test('expensive probes leave time to capture and confirm a late semantic change'
   })
   assertReady(observed)
   assert.ok(observed.probes.length > 0)
+})
+
+test('aborting a stalled checkpoint probe releases the observer before the probe returns', { timeout: 1500 }, async () => {
+  const controller = new AbortController()
+  const entered = Promise.withResolvers()
+  const stalled = Promise.withResolvers()
+  const observation = observe(() => original, {
+    signal: controller.signal,
+    fastHash() { entered.resolve(); return stalled.promise },
+  })
+  await entered.promise
+  controller.abort()
+  const nextTick = new Promise(resolve => setImmediate(() => resolve(null)))
+  const aborted = await Promise.race([observation, nextTick])
+  assert.ok(aborted, 'must detach on abort instead of waiting for the probe deadline')
+  const { result, captures } = aborted
+  assert.equal(result, null)
+  assert.deepEqual(captures, ['original'])
+  stalled.reject(new Error('late probe error'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(captures, ['original'])
+})
+
+test('a stalled probe forfeits its slot to a full capture and cannot replace the confirmed frame', { timeout: 1500 }, async () => {
+  const stalled = Promise.withResolvers()
+  let calls = 0
+  const observed = await observe((_ms, index) => index === 0 ? original : ready, {
+    fastHash() { calls++; return stalled.promise },
+  })
+  assert.equal(calls, 1)
+  assert.equal(observed.result.checkpointSettle.probeFailures, 1)
+  assertReady(observed)
+  stalled.resolve({ ok: true, hash: original.hash, frameGen: 999 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(observed.captures, ['original', 'ready', 'ready'])
+  assertReady(observed)
+})
+
+test('abort drains a pending full capture before returning and never publishes its frame', { timeout: 1500 }, async () => {
+  const controller = new AbortController()
+  const entered = Promise.withResolvers()
+  const capture = Promise.withResolvers()
+  const observation = observe(() => {
+    entered.resolve()
+    return capture.promise
+  }, { signal: controller.signal })
+  await entered.promise
+  controller.abort()
+  const nextTick = new Promise(resolve => setImmediate(() => resolve('pending')))
+  assert.equal(await Promise.race([observation, nextTick]), 'pending')
+  capture.resolve(ready)
+  const { result, captures } = await observation
+  assert.equal(result, null)
+  assert.deepEqual(captures, ['ready'])
 })
 
 test('the probe switch and macOS both preserve full-only scheduling', async () => {

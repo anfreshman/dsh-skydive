@@ -21,15 +21,25 @@ namespace SkydiveNative
         private static readonly object StdoutLock = new object();
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
 
+        // Only short state transitions here. Hooks never wait on stdout or SendInput.
+        private static readonly object GuardLock = new object();
+        private static readonly Queue<Dictionary<string, object>> PendingPreempts = new Queue<Dictionary<string, object>>();
+        private static int _guardId;
+        private static long _stopChordUntil;
         private static volatile int _armed = 0;
+        private static volatile bool _nativeTakeover = false;
         private static volatile int _injecting = 0;
         private static volatile int _running = 1;
         private static volatile int _mouseThresholdPx = 150;
         private static int _anchorMouseX = 0;
         private static int _anchorMouseY = 0;
+        private static int _previousMouseX, _previousMouseY;
         private static int _hasMouseAnchor = 0;
         private static long _anchorWindowStartMs = 0;
         private static long _mouseGraceUntilMs = 0;
+        private static long _inputDeadlineMs = 0;
+        private static string _typeExpectedFgHandle = "";
+        private static IntPtr _typeExpectedFocus = IntPtr.Zero;
 
         private static int _currentFrameGen = 0;
         private static string _lastMonitorKey = "";
@@ -45,8 +55,6 @@ namespace SkydiveNative
         private static byte[] _lastGray = null;
         private static int _lastGrayW = 0;
         private static int _lastGrayH = 0;
-        private static volatile int _leftMouseHeld = 0;
-        private static volatile int _rightMouseHeld = 0;
         private static volatile int _petVisible = 0;
         private static volatile int _annotateInteractive = 0;
         private static Rectangle _petScreenBounds = Rectangle.Empty;
@@ -67,10 +75,18 @@ namespace SkydiveNative
         private const int WH_KEYBOARD_LL = 13;
         private const int WH_MOUSE_LL = 14;
         private const int WM_KEYDOWN = 0x0100;
+        private const int WM_KEYUP = 0x0101;
         private const int WM_SYSKEYDOWN = 0x0104;
+        private const int WM_SYSKEYUP = 0x0105;
         private const int WM_MOUSEMOVE = 0x0200;
         private const int WM_LBUTTONDOWN = 0x0201;
         private const int WM_RBUTTONDOWN = 0x0204;
+        private const int WM_MBUTTONDOWN = 0x0207;
+        private const int WM_LBUTTONUP = 0x0202;
+        private const int WM_RBUTTONUP = 0x0205;
+        private const int WM_MBUTTONUP = 0x0208;
+        private const int WM_MOUSEWHEEL = 0x020A;
+        private const int WM_MOUSEHWHEEL = 0x020E;
         private const int WM_QUIT = 0x0012;
         private const uint LLKHF_INJECTED = 0x00000010;
         private const uint LLMHF_INJECTED = 0x00000001;
@@ -252,11 +268,13 @@ namespace SkydiveNative
         [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseClipboard();
         [DllImport("user32.dll", SetLastError = true)] private static extern bool EmptyClipboard();
         [DllImport("user32.dll")] private static extern uint EnumClipboardFormats(uint format);
+        [DllImport("user32.dll")] private static extern int CountClipboardFormats();
         [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint uFormat);
         [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
         [DllImport("user32.dll")] private static extern bool IsClipboardFormatAvailable(uint format);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterClipboardFormat(string lpszFormat);
         [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll")] private static extern IntPtr GetClipboardOwner();
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalLock(IntPtr hMem);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GlobalUnlock(IntPtr hMem);
@@ -509,6 +527,8 @@ namespace SkydiveNative
             }
 
             _running = 0;
+            Interlocked.Exchange(ref _armed, 0);
+            ReleaseAllInputs();
             try { if (_overlayHost != null) _overlayHost.Dispose(); } catch { }
             try { if (_petHost != null) _petHost.Dispose(); } catch { }
             if (_hookThreadId != 0)
@@ -536,30 +556,44 @@ namespace SkydiveNative
 
         private static IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && _injecting == 0)
+            if (nCode >= 0)
             {
                 int msg = wParam.ToInt32();
-                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                bool up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || up)
                 {
                     var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                    if (info.dwExtraInfo != SKYD_EXTRA_TAG)
+                    if (info.dwExtraInfo == SKYD_EXTRA_TAG && (info.flags & LLKHF_INJECTED) != 0)
                     {
+                        // VK_PACKET carries UTF-16, not a physical key.
+                        int id = info.vkCode == 0xE7 ? 256 + (int)info.scanCode : NormalizeKey((int)info.vkCode);
+                        if (SuppressOwnInput(id, up)) return new IntPtr(1);
+                    }
+                    else if (!up)
+                    {
+                        YieldInput((int)info.vkCode);
                         if (_annotateInteractive == 1 && info.vkCode == VK_ESCAPE)
                         {
                             try { if (_overlayHost != null) _overlayHost.Clear("annotation"); } catch { }
                             return CallNextHookEx(_kbHook, nCode, wParam, lParam);
                         }
-                        if (_armed == 1)
+                        bool stopChord = info.vkCode == VK_SPACE &&
+                            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                            (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                        if (stopChord)
+                        {
+                            TriggerPreempt("hotkey_abort");
+                        }
+                        else if (_armed == 1)
                         {
                             if (info.vkCode == VK_ESCAPE)
                             {
                                 TriggerPreempt("esc_abort");
                             }
-                            else if (info.vkCode == VK_SPACE &&
-                                     (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
-                                     (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
+                            else if (_nativeTakeover && (_injecting == 1 || !IsModifierKey(info.vkCode)))
                             {
-                                TriggerPreempt("hotkey_abort");
+                                // Leave Ctrl and Shift available for the stop chord while idle.
+                                TriggerPreempt("physical_keyboard_takeover");
                             }
                         }
                     }
@@ -570,14 +604,46 @@ namespace SkydiveNative
 
         private static IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && _armed == 1 && _injecting == 0)
+            if (nCode >= 0)
             {
                 int msg = wParam.ToInt32();
-                if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+                bool click = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+                bool wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
+                bool up = msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP;
+                if (msg == WM_MOUSEMOVE || click || up || wheel)
                 {
                     var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                    if (info.dwExtraInfo != SKYD_EXTRA_TAG)
+                    if (info.dwExtraInfo == SKYD_EXTRA_TAG && (info.flags & LLMHF_INJECTED) != 0)
                     {
+                        int id = msg == WM_LBUTTONUP || msg == WM_LBUTTONDOWN ? 1 :
+                                 msg == WM_RBUTTONUP || msg == WM_RBUTTONDOWN ? 2 : up || click ? 4 : 0;
+                        if (SuppressOwnInput(id, up)) return new IntPtr(1);
+                        if (_nativeTakeover && msg == WM_MOUSEMOVE && _armed == 1)
+                        {
+                            // Shift the origin by just our displacement. Keep
+                            // any human motion accumulated between drag steps.
+                            if (_hasMouseAnchor == 0)
+                            {
+                                _anchorMouseX = info.pt.x;
+                                _anchorMouseY = info.pt.y;
+                                _anchorWindowStartMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                _hasMouseAnchor = 1;
+                            }
+                            else
+                            {
+                                _anchorMouseX += info.pt.x - _previousMouseX;
+                                _anchorMouseY += info.pt.y - _previousMouseY;
+                            }
+                            _previousMouseX = info.pt.x;
+                            _previousMouseY = info.pt.y;
+                        }
+                    }
+                    else if (!up && (!wheel || _nativeTakeover))
+                    {
+                        if (click) YieldInput(msg == WM_LBUTTONDOWN ? 1 : msg == WM_RBUTTONDOWN ? 2 : 4);
+                        if (_armed != 1 || (_injecting == 1 && !_nativeTakeover)) return CallNextHookEx(_msHook, nCode, wParam, lParam);
+                        if (msg == WM_MBUTTONDOWN && !_nativeTakeover)
+                            return CallNextHookEx(_msHook, nCode, wParam, lParam);
                         if (_annotateInteractive == 1)
                         {
                             return CallNextHookEx(_msHook, nCode, wParam, lParam);
@@ -592,17 +658,19 @@ namespace SkydiveNative
                             }
                         }
                         long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                        if (nowMs < _mouseGraceUntilMs)
+                        if (nowMs < _mouseGraceUntilMs && !_nativeTakeover)
                         {
                             _hasMouseAnchor = 0;
                             return CallNextHookEx(_msHook, nCode, wParam, lParam);
                         }
-                        if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+                        if (click || wheel)
                         {
                             TriggerPreempt("physical_mouse_takeover");
                         }
                         else if (msg == WM_MOUSEMOVE)
                         {
+                            _previousMouseX = info.pt.x;
+                            _previousMouseY = info.pt.y;
                             if (_hasMouseAnchor == 0 || (nowMs - _anchorWindowStartMs) > 650)
                             {
                                 _anchorMouseX = info.pt.x;
@@ -612,8 +680,8 @@ namespace SkydiveNative
                             }
                             else
                             {
-                                int dx = info.pt.x - _anchorMouseX;
-                                int dy = info.pt.y - _anchorMouseY;
+                                long dx = info.pt.x - _anchorMouseX;
+                                long dy = info.pt.y - _anchorMouseY;
                                 int th = _mouseThresholdPx;
                                 if (dx * dx + dy * dy >= th * th)
                                 {
@@ -627,67 +695,253 @@ namespace SkydiveNative
             return CallNextHookEx(_msHook, nCode, wParam, lParam);
         }
 
-        private static void ReleaseAllInputs()
+        // Only the serial command loop and the deferred cleanup worker take
+        // InputLock. A hook must never wait for the thread inside SendInput.
+        private static readonly object InputLock = new object();
+        private static readonly List<INPUT> OwnedReleases = new List<INPUT>();
+        private static readonly int[] Reserved = new int[256];
+
+        private static bool IsModifierKey(uint vk)
         {
-            Interlocked.Exchange(ref _injecting, 1);
-            try
+            return vk == VK_SHIFT || vk == VK_CONTROL || (vk >= 0xA0 && vk <= 0xA3);
+        }
+
+        private static int NormalizeKey(int vk)
+        {
+            // The generic modifiers used by MakeKeyInput map to the left keys.
+            if (vk == 0xA0) return VK_SHIFT;
+            if (vk == 0xA2) return VK_CONTROL;
+            if (vk == 0xA4) return 0x12;
+            return vk;
+        }
+
+        private static bool SuppressOwnInput(int id, bool up)
+        {
+            // Never block other applications' events. Only our own tagged
+            // releases are eligible for suppression after ownership changes.
+            if (id > 0 && id < 256 && !IsReserved(id)) return true;
+            if (up || _armed >= 0) return false;
+            if (id > 0 && id < 256) Interlocked.Exchange(ref Reserved[id], 0);
+            return true;
+        }
+
+        private static void YieldInput(int vk)
+        {
+            vk = NormalizeKey(vk);
+            if (vk > 0 && vk < Reserved.Length) Interlocked.Exchange(ref Reserved[vk], 0);
+        }
+
+        private static int InputId(INPUT input)
+        {
+            if (input.type == INPUT_KEYBOARD)
+                return (input.u.ki.dwFlags & KEYEVENTF_UNICODE) != 0 ? 256 + input.u.ki.wScan : input.u.ki.wVk;
+            uint f = input.u.mi.dwFlags;
+            if ((f & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP)) != 0) return 1;
+            if ((f & (MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP)) != 0) return 2;
+            if ((f & (MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP)) != 0) return 4;
+            return 0;
+        }
+
+        private static bool IsRelease(INPUT input)
+        {
+            return input.type == INPUT_KEYBOARD ? (input.u.ki.dwFlags & KEYEVENTF_KEYUP) != 0
+                : (input.u.mi.dwFlags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP)) != 0;
+        }
+
+        private static void CheckTakeover()
+        {
+            if (_armed < 0) throw new OperationCanceledException("input_preempted");
+        }
+
+        private static void CheckTypeTarget()
+        {
+            CheckTakeover();
+            if (_inputDeadlineMs > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _inputDeadlineMs)
+                throw new OperationCanceledException("input_deadline_exceeded");
+            if (_typeExpectedFgHandle.Length == 0) return;
+            IntPtr fgHwnd;
+            IntPtr focusHwnd = TryGetFocusedChildHwnd(out fgHwnd);
+            // A focus lookup can outlast the deadline or a human takeover.
+            CheckTakeover();
+            if (_inputDeadlineMs > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _inputDeadlineMs)
+                throw new OperationCanceledException("input_deadline_exceeded");
+            if (fgHwnd == IntPtr.Zero ||
+                !string.Equals(fgHwnd.ToInt64().ToString(), _typeExpectedFgHandle, StringComparison.Ordinal) ||
+                focusHwnd == IntPtr.Zero || focusHwnd != _typeExpectedFocus)
+                throw new OperationCanceledException("input_focus_changed");
+        }
+
+        private static readonly int[] HoldKeys = { VK_CONTROL, VK_SHIFT, 0x12, 0x5B, 0x5C, 1, 2, 4 };
+
+        private static void CheckHeldInputs()
+        {
+            CheckTakeover();
+            if (!_nativeTakeover || _armed != 1) return;
+            // A modifier pressed before arming can turn ordinary typing into a
+            // shortcut. A held button can turn even a pre-move into a drag.
+            foreach (int id in HoldKeys)
             {
-                var list = new List<INPUT>();
-                ushort[] mods = { 0x11, 0x10, 0x12, 0x5B, 0x5C }; // Ctrl, Shift, Alt, LWin, RWin
-                foreach (ushort vk in mods)
+                if (IsReserved(id) || (GetAsyncKeyState(id) & 0x8000) == 0) continue;
+                TriggerPreempt(id <= 4 ? "physical_mouse_takeover" : "physical_keyboard_takeover");
+                throw new OperationCanceledException("input_already_held");
+            }
+            CheckTakeover();
+        }
+
+        private static bool IsReserved(int id)
+        {
+            return id >= 256 || Interlocked.CompareExchange(ref Reserved[id], 0, 0) == 1;
+        }
+
+        private static void RecordAccepted(INPUT input)
+        {
+            int id = InputId(input);
+            if (id == 0) return;
+            if (IsRelease(input))
+            {
+                for (int i = OwnedReleases.Count - 1; i >= 0; --i)
                 {
-                    if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                    if (InputId(OwnedReleases[i]) != id) continue;
+                    OwnedReleases.RemoveAt(i);
+                    break;
+                }
+                if (id < 256) Interlocked.Exchange(ref Reserved[id], 0);
+                return;
+            }
+            if (input.type == INPUT_KEYBOARD) input.u.ki.dwFlags |= KEYEVENTF_KEYUP;
+            else input.u.mi.dwFlags = id == 1 ? MOUSEEVENTF_LEFTUP : id == 2 ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_MIDDLEUP;
+            OwnedReleases.Add(input);
+        }
+
+        private static void SendTracked(INPUT[] inputs)
+        {
+            lock (InputLock)
+            {
+                CheckHeldInputs();
+                int prepared = 0;
+                int accepted = 0;
+                try
+                {
+                    // Reserve before calling the OS. A physical down in the
+                    // hook can revoke ownership even before SendInput returns.
+                    for (; prepared < inputs.Length; ++prepared)
                     {
-                        var u = new INPUT { type = INPUT_KEYBOARD };
-                        u.u.ki.wVk = vk;
-                        u.u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(vk) ? KEYEVENTF_EXTENDEDKEY : 0u);
-                        u.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                        list.Add(u);
+                        INPUT item = inputs[prepared];
+                        int id = InputId(item);
+                        if (id == 0 || id >= 256) continue;
+                        if (IsRelease(item))
+                        {
+                            if (!IsReserved(id)) throw new OperationCanceledException("input_not_owned");
+                        }
+                        else if ((GetAsyncKeyState(id) & 0x8000) != 0 ||
+                                 Interlocked.CompareExchange(ref Reserved[id], 1, 0) != 0)
+                        {
+                            if (_armed == 1) TriggerPreempt(item.type == INPUT_KEYBOARD ?
+                                "physical_keyboard_takeover" : "physical_mouse_takeover");
+                            throw new OperationCanceledException("input_already_held");
+                        }
+                    }
+                    // Enter can legitimately change focus. Always finish the
+                    // matching release, even if the typing deadline elapsed.
+                    if (inputs.Length > 0 && !IsRelease(inputs[0])) CheckTypeTarget();
+                    else CheckTakeover();
+                    for (int i = 0; i < inputs.Length; ++i)
+                    {
+                        int id = InputId(inputs[i]);
+                        if (id > 0 && !IsReserved(id)) throw new OperationCanceledException("input_not_owned");
+                    }
+                    accepted = (int)SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+                    for (int i = 0; i < accepted; ++i) RecordAccepted(inputs[i]);
+                    if (accepted != inputs.Length) throw new OperationCanceledException("input_incomplete");
+                    CheckTakeover();
+                }
+                finally
+                {
+                    for (int i = accepted; i < prepared; ++i)
+                    {
+                        int id = InputId(inputs[i]);
+                        if (id > 0 && id < 256 && !IsRelease(inputs[i])) Interlocked.Exchange(ref Reserved[id], 0);
                     }
                 }
-                if (Interlocked.Exchange(ref _leftMouseHeld, 0) == 1)
-                {
-                    var mu = new INPUT { type = INPUT_MOUSE };
-                    mu.u.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-                    mu.u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
-                    list.Add(mu);
-                }
-                if (Interlocked.Exchange(ref _rightMouseHeld, 0) == 1)
-                {
-                    var mu = new INPUT { type = INPUT_MOUSE };
-                    mu.u.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-                    mu.u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
-                    list.Add(mu);
-                }
-                if (list.Count > 0)
-                {
-                    SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
-                }
             }
-            catch { }
-            finally
+        }
+
+        private static bool ReleaseAllInputs()
+        {
+            lock (InputLock)
             {
-                Interlocked.Exchange(ref _injecting, 0);
+                for (int i = OwnedReleases.Count - 1; i >= 0; --i)
+                {
+                    INPUT release = OwnedReleases[i];
+                    int id = InputId(release);
+                    if (IsReserved(id))
+                    {
+                        if (SendInput(1, new[] { release }, Marshal.SizeOf(typeof(INPUT))) != 1) continue;
+                        if (id < 256) Interlocked.Exchange(ref Reserved[id], 0);
+                    }
+                    OwnedReleases.RemoveAt(i);
+                }
+                return OwnedReleases.Count == 0;
+            }
+        }
+
+        private static void ReleaseIfPreempted()
+        {
+            lock (InputLock)
+            {
+                // A delayed worker from a previous task cannot touch a new one.
+                if (_armed < 0) ReleaseAllInputs();
             }
         }
 
         private static void TriggerPreempt(string reason)
         {
-            if (Interlocked.Exchange(ref _armed, 0) == 1)
+            lock (GuardLock)
             {
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                bool upgrade = _armed != 1 && reason == "hotkey_abort" && now <= _stopChordUntil;
+                if (_armed != 1 && !upgrade) return;
+                if (!upgrade) _armed = -1;
+                _stopChordUntil = reason == "physical_keyboard_takeover" ? now + 1200 : 0;
                 _hasMouseAnchor = 0;
-                ThreadPool.QueueUserWorkItem(_ => ReleaseAllInputs());
-                Emit(new Dictionary<string, object>
+                PendingPreempts.Enqueue(new Dictionary<string, object>
                 {
                     { "event", "preempt" },
                     { "reason", reason },
-                    { "ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }
+                    { "guardId", _guardId },
+                    { "upgrade", upgrade },
+                    { "ts", now }
                 });
+            }
+            ThreadPool.QueueUserWorkItem(_ => ReleaseIfPreempted());
+            ThreadPool.QueueUserWorkItem(_ => FlushPreempts());
+        }
+
+        private static void FlushPreempts()
+        {
+            lock (StdoutLock)
+            {
+                while (true)
+                {
+                    Dictionary<string, object> evt;
+                    lock (GuardLock)
+                    {
+                        if (PendingPreempts.Count == 0) return;
+                        evt = PendingPreempts.Dequeue();
+                    }
+                    try
+                    {
+                        Console.Out.WriteLine(new JavaScriptSerializer().Serialize(evt));
+                        Console.Out.Flush();
+                    }
+                    catch (IOException) { return; }
+                }
             }
         }
 
         private static void ResetMouseAnchorAfterInject(int graceMs)
         {
+            if (_nativeTakeover) return;
             _hasMouseAnchor = 0;
             long until = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + graceMs;
             if (until > _mouseGraceUntilMs) _mouseGraceUntilMs = until;
@@ -707,21 +961,28 @@ namespace SkydiveNative
                     };
 
                 case "arm_guard":
+                    lock (GuardLock) { _armed = 0; _stopChordUntil = 0; }
+                    if (!ReleaseAllInputs()) return new Dictionary<string, object> { { "ok", false }, { "error", "input_release_failed" } };
+                    _nativeTakeover = GetBool(req, "nativeTakeover", false);
+                    if (_nativeTakeover && (_kbHook == IntPtr.Zero || _msHook == IntPtr.Zero))
+                        return new Dictionary<string, object> { { "ok", false }, { "error", "input_guard_unavailable" } };
                     _mouseThresholdPx = Math.Max(40, GetInt(req, "mouseThresholdPx", 150));
                     _hasMouseAnchor = 0;
                     _mouseGraceUntilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + Math.Max(0, GetInt(req, "graceMs", 600));
-                    Interlocked.Exchange(ref _armed, 1);
-                    return new Dictionary<string, object> { { "ok", true }, { "armed", true } };
+                    lock (GuardLock)
+                    {
+                        _guardId = GetInt(req, "id", 0);
+                        _armed = 1;
+                    }
+                    return new Dictionary<string, object> { { "ok", true }, { "armed", true }, { "guardId", _guardId }, { "nativeTakeover", _nativeTakeover } };
 
                 case "disarm_guard":
-                    Interlocked.Exchange(ref _armed, 0);
+                    lock (GuardLock) { _armed = 0; }
                     _hasMouseAnchor = 0;
-                    ReleaseAllInputs();
-                    return new Dictionary<string, object> { { "ok", true }, { "armed", false } };
+                    return new Dictionary<string, object> { { "ok", ReleaseAllInputs() }, { "armed", false } };
 
                 case "release_inputs":
-                    ReleaseAllInputs();
-                    return new Dictionary<string, object> { { "ok", true } };
+                    return new Dictionary<string, object> { { "ok", ReleaseAllInputs() } };
 
                 case "capture":
                     return HandleCapture(req);
@@ -733,7 +994,41 @@ namespace SkydiveNative
                     return HandleFastHash(req);
 
                 case "act":
-                    return HandleAction(req);
+                    try
+                    {
+                        if ((_nativeTakeover || req.ContainsKey("guardId")) &&
+                            (_armed != 1 || _guardId <= 0 || GetInt(req, "guardId", -1) != _guardId))
+                            return new Dictionary<string, object> { { "ok", false }, { "error", "input_guard_expired" } };
+                        string requestedAction = GetString(req, "action", "");
+                        if (requestedAction == "type")
+                        {
+                            _inputDeadlineMs = GetLong(req, "inputDeadlineMs", 0);
+                            _typeExpectedFgHandle = GetString(req, "expectedFgHandle", "");
+                            IntPtr fg;
+                            _typeExpectedFocus = TryGetFocusedChildHwnd(out fg);
+                            if (fg == IntPtr.Zero || _typeExpectedFocus == IntPtr.Zero)
+                                throw new OperationCanceledException("input_focus_changed");
+                            if (_typeExpectedFgHandle.Length == 0) _typeExpectedFgHandle = fg.ToInt64().ToString();
+                            CheckTypeTarget();
+                        }
+                        CheckTakeover();
+                        return HandleAction(req);
+                    }
+                    catch (OperationCanceledException ex)
+                    {
+                        return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message }, { "released", ReleaseAllInputs() } };
+                    }
+                    catch
+                    {
+                        ReleaseAllInputs();
+                        throw;
+                    }
+                    finally
+                    {
+                        _inputDeadlineMs = 0;
+                        _typeExpectedFgHandle = "";
+                        _typeExpectedFocus = IntPtr.Zero;
+                    }
 
                 case "pet_update":
                     return HandlePetUpdate(req);
@@ -968,6 +1263,7 @@ namespace SkydiveNative
             if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
             try
             {
+                CheckTakeover();
                 if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
                 else ShowWindow(hWnd, SW_SHOW);
 
@@ -985,7 +1281,9 @@ namespace SkydiveNative
                 {
                     if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
                     if (tgtTid != 0 && tgtTid != curTid) attachedTgt = AttachThreadInput(curTid, tgtTid, true);
+                    CheckTakeover();
                     BringWindowToTop(hWnd);
+                    CheckTakeover();
                     SetForegroundWindow(hWnd);
                 }
                 finally
@@ -2741,6 +3039,7 @@ namespace SkydiveNative
             Interlocked.Exchange(ref _injecting, 1);
             try
             {
+                CheckHeldInputs();
                 switch (action)
                 {
                     case "move":
@@ -2757,12 +3056,10 @@ namespace SkydiveNative
                         bool isDown = action == "mouse_down";
                         if (isRight)
                         {
-                            Interlocked.Exchange(ref _rightMouseHeld, isDown ? 1 : 0);
                             SendMouseFlags(isDown ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP, 0);
                         }
                         else
                         {
-                            Interlocked.Exchange(ref _leftMouseHeld, isDown ? 1 : 0);
                             SendMouseFlags(isDown ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP, 0);
                         }
                         break;
@@ -2803,15 +3100,13 @@ namespace SkydiveNative
                         int x2 = GetInt(req, "x2", 500);
                         int y2 = GetInt(req, "y2", 500);
                         int steps = Math.Max(6, Math.Min(24, GetInt(req, "steps", 12)));
-                        bool wasArmed = (_armed == 1);
                         MoveNorm(x1, y1);
                         Thread.Sleep(15);
-                        Interlocked.Exchange(ref _leftMouseHeld, 1);
                         SendMouseFlags(MOUSEEVENTF_LEFTDOWN, 0);
                         Thread.Sleep(20);
                         for (int i = 1; i <= steps; i++)
                         {
-                            if (wasArmed && _armed == 0) break;
+                            CheckTakeover();
                             int ix = x1 + (int)Math.Round((x2 - x1) * (i / (double)steps));
                             int iy = y1 + (int)Math.Round((y2 - y1) * (i / (double)steps));
                             MoveNorm(ix, iy);
@@ -2819,7 +3114,6 @@ namespace SkydiveNative
                         }
                         Thread.Sleep(18);
                         SendMouseFlags(MOUSEEVENTF_LEFTUP, 0);
-                        Interlocked.Exchange(ref _leftMouseHeld, 0);
                         break;
                     }
 
@@ -2883,7 +3177,9 @@ namespace SkydiveNative
                                 { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
                             };
                         }
+                        CheckTakeover();
                         bool switched = ActivateExistingWindow(targetHwnd);
+                        CheckTakeover();
                         sw.Stop();
                         var titleSb = new StringBuilder(160);
                         GetWindowText(targetHwnd, titleSb, titleSb.Capacity);
@@ -2911,6 +3207,7 @@ namespace SkydiveNative
 
                     case "type":
                     {
+                        CheckTypeTarget();
                         string text = GetString(req, "text", "");
                         bool pressEnter = GetBool(req, "enter", false);
                         if (!string.IsNullOrEmpty(text))
@@ -2922,14 +3219,20 @@ namespace SkydiveNative
                             IntPtr imeWnd;
                             int prevImeOpen, prevConv;
                             bool imeChanged = SuspendForegroundIme(out imeWnd, out prevImeOpen, out prevConv);
+                            Exception primary = null;
                             try
                             {
                                 SendKeyCombo("enter");
                                 if (imeChanged) Thread.Sleep(25);
                             }
+                            catch (Exception ex) { primary = ex; throw; }
                             finally
                             {
-                                if (imeChanged) RestoreForegroundIme(imeWnd, prevImeOpen, prevConv);
+                                if (imeChanged)
+                                {
+                                    try { RestoreForegroundIme(imeWnd, prevImeOpen, prevConv); }
+                                    catch { if (primary == null) throw; }
+                                }
                             }
                         }
                         break;
@@ -2951,7 +3254,8 @@ namespace SkydiveNative
                             }
                             bool handleMismatch = !string.IsNullOrEmpty(expectedFgHandle) && expectedFgHandle != "0" && !string.Equals(curHandle, expectedFgHandle, StringComparison.Ordinal);
                             bool pidMismatch = expectedFgPid > 0 && (int)curPid != expectedFgPid;
-                            if (pidMismatch || (expectedFgPid <= 0 && handleMismatch))
+                            // One process may own several windows. A matching PID cannot excuse a different HWND.
+                            if (pidMismatch || handleMismatch)
                             {
                                 return new Dictionary<string, object>
                                 {
@@ -2995,6 +3299,7 @@ namespace SkydiveNative
                             long rem = ms - waitSw.ElapsedMilliseconds;
                             if (rem <= 0) break;
                             Thread.Sleep((int)Math.Min(25, rem));
+                            CheckTakeover();
 
                             if (!smart) continue;
 
@@ -3053,6 +3358,7 @@ namespace SkydiveNative
                                 }
                             }
                         }
+                        CheckTakeover();
                         sw.Stop();
                         return new Dictionary<string, object>
                         {
@@ -3066,6 +3372,7 @@ namespace SkydiveNative
                     default:
                         return new Dictionary<string, object> { { "ok", false }, { "error", "unknown action: " + action } };
                 }
+                CheckTakeover();
                 ResetMouseAnchorAfterInject(120);
             }
             finally
@@ -3104,7 +3411,7 @@ namespace SkydiveNative
             inp[0].u.mi.dy = absY;
             inp[0].u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
             inp[0].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
-            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+            SendTracked(inp);
         }
 
         private static void SendMouseClick(string button, int count)
@@ -3131,7 +3438,7 @@ namespace SkydiveNative
                 inp[1].type = INPUT_MOUSE;
                 inp[1].u.mi.dwFlags = upFlag;
                 inp[1].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
-                SendInput(2, inp, Marshal.SizeOf(typeof(INPUT)));
+                SendTracked(inp);
                 if (i + 1 < count) Thread.Sleep(24);
             }
         }
@@ -3143,10 +3450,18 @@ namespace SkydiveNative
             inp[0].u.mi.dwFlags = flags;
             inp[0].u.mi.mouseData = mouseData;
             inp[0].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
-            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+            SendTracked(inp);
         }
 
         private static IntPtr GetFocusedChildHwnd(out IntPtr fgHwnd)
+        {
+            // Best-effort only for IME and control inspection. Sending text
+            // requires a real focus handle even if a foreground window exists.
+            IntPtr focus = TryGetFocusedChildHwnd(out fgHwnd);
+            return focus == IntPtr.Zero ? fgHwnd : focus;
+        }
+
+        private static IntPtr TryGetFocusedChildHwnd(out IntPtr fgHwnd)
         {
             fgHwnd = GetForegroundWindow();
             if (fgHwnd == IntPtr.Zero) return IntPtr.Zero;
@@ -3155,74 +3470,89 @@ namespace SkydiveNative
             if (tid != 0)
             {
                 var gui = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
-                if (GetGUIThreadInfo(tid, ref gui) && gui.hwndFocus != IntPtr.Zero)
+                if (GetGUIThreadInfo(tid, ref gui) && gui.hwndFocus != IntPtr.Zero && GetForegroundWindow() == fgHwnd)
                 {
                     return gui.hwndFocus;
                 }
             }
-            return fgHwnd;
+            return IntPtr.Zero;
         }
 
         private static bool SuspendForegroundIme(out IntPtr imeWnd, out int prevOpenStatus, out int prevConvMode)
         {
             imeWnd = IntPtr.Zero;
-            prevOpenStatus = 0;
-            prevConvMode = 0;
-            IntPtr fgHwnd;
-            IntPtr focusHwnd = GetFocusedChildHwnd(out fgHwnd);
-            if (focusHwnd != IntPtr.Zero) imeWnd = ImmGetDefaultIMEWnd(focusHwnd);
-            if (imeWnd == IntPtr.Zero && fgHwnd != IntPtr.Zero && fgHwnd != focusHwnd)
-            {
-                imeWnd = ImmGetDefaultIMEWnd(fgHwnd);
-            }
-            if (imeWnd == IntPtr.Zero) return false;
-            IntPtr resOpen, resConv;
-            if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_GETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out resOpen) != IntPtr.Zero)
-            {
-                prevOpenStatus = resOpen.ToInt32();
-            }
-            if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_GETCONVERSIONMODE), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out resConv) != IntPtr.Zero)
-            {
-                prevConvMode = resConv.ToInt32();
-            }
-            bool changed = false;
-            if (prevConvMode != 0)
-            {
-                IntPtr tmp;
-                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETCONVERSIONMODE), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
-                changed = true;
-            }
-            if (prevOpenStatus != 0)
-            {
-                IntPtr tmp;
-                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
-                changed = true;
-            }
-            // Also try fgHwnd's IME window if different from focusHwnd's IME window
-            if (fgHwnd != IntPtr.Zero && fgHwnd != focusHwnd)
-            {
-                IntPtr fgIme = ImmGetDefaultIMEWnd(fgHwnd);
-                if (fgIme != IntPtr.Zero && fgIme != imeWnd)
-                {
-                    IntPtr tmp;
-                    SendMessageTimeout(fgIme, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
-                }
-            }
-            return changed;
+            prevOpenStatus = prevConvMode = 0;
+            IntPtr fg;
+            IntPtr focus = TryGetFocusedChildHwnd(out fg);
+            if (fg == IntPtr.Zero || focus == IntPtr.Zero) return false;
+            IntPtr ime = ImmGetDefaultIMEWnd(focus);
+            if (ime == IntPtr.Zero) return false;
+            // Only change the open flag. Resetting the conversion mode as well
+            // would create a second mutation to undo on timeout or takeover.
+            IntPtr open, mode, result;
+            if (SendMessageTimeout(ime, WM_IME_CONTROL, new IntPtr(IMC_GETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out open) == IntPtr.Zero ||
+                open != new IntPtr(1) ||
+                SendMessageTimeout(ime, WM_IME_CONTROL, new IntPtr(IMC_GETCONVERSIONMODE), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out mode) == IntPtr.Zero ||
+                !IsSameImeTarget(fg, focus, ime)) return false;
+            CheckTypeTarget();
+            // IMC_SETOPENSTATUS does not promise a meaningful LRESULT. Treat only
+            // SendMessageTimeout failure as a transport error, then verify the
+            // requested state with IMC_GETOPENSTATUS below.
+            if (SendMessageTimeout(ime, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out result) == IntPtr.Zero)
+                throw new OperationCanceledException("input_ime_unconfirmed");
+            if (!IsSameImeTarget(fg, focus, ime) ||
+                SendMessageTimeout(ime, WM_IME_CONTROL, new IntPtr(IMC_GETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out open) == IntPtr.Zero ||
+                open != IntPtr.Zero)
+                throw new OperationCanceledException("input_ime_unconfirmed");
+            _imeFg = fg;
+            _imeFocus = focus;
+            imeWnd = ime;
+            prevOpenStatus = 1;
+            prevConvMode = unchecked((int)mode.ToInt64());
+            return true;
+        }
+
+        // Suspend and restore run synchronously on the same command thread.
+        [ThreadStatic] private static IntPtr _imeFg, _imeFocus;
+
+        private static bool IsSameImeTarget(IntPtr fg, IntPtr focus, IntPtr ime)
+        {
+            IntPtr currentFg;
+            IntPtr currentFocus = TryGetFocusedChildHwnd(out currentFg);
+            return currentFocus != IntPtr.Zero && currentFg == fg && currentFocus == focus &&
+                ImmGetDefaultIMEWnd(currentFocus) == ime;
         }
 
         private static void RestoreForegroundIme(IntPtr imeWnd, int prevOpenStatus, int prevConvMode)
         {
-            if (imeWnd == IntPtr.Zero) return;
-            IntPtr res;
-            if (prevOpenStatus != 0)
-            {
-                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), new IntPtr(prevOpenStatus), SMTO_ABORTIFHUNG, 60, out res);
-            }
-            if (prevConvMode != 0)
-            {
-                SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETCONVERSIONMODE), new IntPtr(prevConvMode), SMTO_ABORTIFHUNG, 60, out res);
-            }
+            IntPtr fg = _imeFg, focus = _imeFocus;
+            _imeFg = _imeFocus = IntPtr.Zero;
+            if (imeWnd == IntPtr.Zero || prevOpenStatus != 1) return;
+            IntPtr currentFg;
+            IntPtr currentFocus = TryGetFocusedChildHwnd(out currentFg);
+            if (currentFg == IntPtr.Zero || currentFocus == IntPtr.Zero)
+                throw new OperationCanceledException("input_ime_restore_unconfirmed");
+            // A changed focus or replaced IME belongs to the user. Do not touch it.
+            if (currentFg != fg || currentFocus != focus || ImmGetDefaultIMEWnd(currentFocus) != imeWnd) return;
+            IntPtr open, result;
+            if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_GETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out open) == IntPtr.Zero)
+                throw new OperationCanceledException("input_ime_restore_unconfirmed");
+            if (open != IntPtr.Zero) return;
+            currentFocus = TryGetFocusedChildHwnd(out currentFg);
+            if (currentFg == IntPtr.Zero || currentFocus == IntPtr.Zero)
+                throw new OperationCanceledException("input_ime_restore_unconfirmed");
+            if (currentFg != fg || currentFocus != focus || ImmGetDefaultIMEWnd(currentFocus) != imeWnd) return;
+            // The setter's LRESULT is not a success indicator. The read-back
+            // immediately below is the authoritative restoration check.
+            if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), new IntPtr(prevOpenStatus), SMTO_ABORTIFHUNG, 60, out result) == IntPtr.Zero)
+                throw new OperationCanceledException("input_ime_restore_unconfirmed");
+            currentFocus = TryGetFocusedChildHwnd(out currentFg);
+            if (currentFg == IntPtr.Zero || currentFocus == IntPtr.Zero)
+                throw new OperationCanceledException("input_ime_restore_unconfirmed");
+            if (currentFg != fg || currentFocus != focus || ImmGetDefaultIMEWnd(currentFocus) != imeWnd) return;
+            if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_GETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out open) == IntPtr.Zero ||
+                open != new IntPtr(prevOpenStatus))
+                throw new OperationCanceledException("input_ime_restore_unconfirmed");
         }
 
         private static bool IsFocusedControlPasswordOrConsole()
@@ -3260,241 +3590,261 @@ namespace SkydiveNative
 
         private sealed class ClipboardSnapshot : IDisposable
         {
-            public List<KeyValuePair<uint, byte[]>> Formats = new List<KeyValuePair<uint, byte[]>>();
-            public Bitmap FallbackBitmap = null;
-            public bool HasContent = false;
-            public bool HasTextOrFiles = false;
+            // Allocate all handles before emptying the user's clipboard. Windows
+            // takes ownership of each handle only after SetClipboardData succeeds.
+            private readonly List<KeyValuePair<uint, IntPtr>> formats = new List<KeyValuePair<uint, IntPtr>>();
+
+            public void Add(uint format, byte[] bytes)
+            {
+                IntPtr block = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
+                if (block == IntPtr.Zero) throw new OperationCanceledException("input_clipboard_alloc");
+                try
+                {
+                    IntPtr dst = GlobalLock(block);
+                    if (dst == IntPtr.Zero) throw new OperationCanceledException("input_clipboard_alloc");
+                    try { Marshal.Copy(bytes, 0, dst, bytes.Length); }
+                    finally { GlobalUnlock(block); }
+                    formats.Add(new KeyValuePair<uint, IntPtr>(format, block));
+                    block = IntPtr.Zero;
+                }
+                finally { if (block != IntPtr.Zero) GlobalFree(block); }
+            }
+
+            // Called with exclusive clipboard access. Never request arbitrary
+            // delayed-rendered OLE formats. Leave unknown data untouched.
+            public bool Capture()
+            {
+                uint[] safe = { CF_UNICODETEXT, CF_HDROP, CfPreferredDropEffect, CF_DIBV5,
+                    CF_DIB, CfPng, CfRtf, CfExcludeMonitor, CfCanHistory, CfCanCloud };
+                long remaining = 32L * 1024L * 1024L;
+                int expectedCount = CountClipboardFormats();
+                if (expectedCount < 0) return false;
+                int observedCount = 0;
+                for (uint fmt = EnumClipboardFormats(0); fmt != 0; fmt = EnumClipboardFormats(fmt))
+                {
+                    observedCount++;
+                    // Windows can synthesize text aliases and CF_BITMAP from DIB.
+                    if ((fmt == 1 || fmt == 7 || fmt == 16) && IsClipboardFormatAvailable(CF_UNICODETEXT)) continue;
+                    if (fmt == CF_BITMAP && (IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5))) continue;
+                    if (Array.IndexOf(safe, fmt) < 0) return false;
+                }
+                if (observedCount != expectedCount) return false;
+                foreach (uint fmt in safe)
+                {
+                    if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) continue;
+                    IntPtr data = GetClipboardData(fmt);
+                    if (data == IntPtr.Zero) return false;
+                    ulong size = GlobalSize(data).ToUInt64();
+                    if (size == 0 || size > (ulong)remaining) return false;
+                    remaining -= (long)size;
+                    IntPtr src = GlobalLock(data);
+                    if (src == IntPtr.Zero) return false;
+                    var bytes = new byte[(int)size];
+                    try { Marshal.Copy(src, bytes, 0, bytes.Length); }
+                    finally { GlobalUnlock(data); }
+                    Add(fmt, bytes);
+                }
+                return true;
+            }
+
+            public bool Publish(bool restoring)
+            {
+                bool success = true;
+                for (int i = 0; i < formats.Count; i++)
+                {
+                    var item = formats[i];
+                    if (item.Value == IntPtr.Zero) continue;
+                    if (SetClipboardData(item.Key, item.Value) == IntPtr.Zero)
+                    {
+                        if (!restoring) return false;
+                        success = false;
+                        continue;
+                    }
+                    formats[i] = default(KeyValuePair<uint, IntPtr>);
+                }
+                return success;
+            }
+
+            public void Restore()
+            {
+                Restore(unchecked(Environment.TickCount + 1500));
+            }
+
+            public void Restore(int deadlineTick)
+            {
+                if (!EmptyClipboard())
+                    throw new OperationCanceledException("input_clipboard_restore");
+                int delay = 8;
+                while (!Publish(true))
+                {
+                    int remaining = unchecked(deadlineTick - Environment.TickCount);
+                    if (remaining <= 0)
+                        throw new OperationCanceledException("input_clipboard_restore");
+                    Thread.Sleep(Math.Min(delay, remaining));
+                    delay = Math.Min(160, delay * 2);
+                }
+            }
 
             public void Dispose()
             {
-                if (FallbackBitmap != null)
-                {
-                    try { FallbackBitmap.Dispose(); } catch { }
-                    FallbackBitmap = null;
-                }
+                foreach (var item in formats)
+                    if (item.Value != IntPtr.Zero) GlobalFree(item.Value);
+                formats.Clear();
             }
         }
 
-        private static bool OpenClipboardWithRetry()
+        private static bool OpenClipboardWithRetry(IntPtr owner)
         {
             for (int i = 0; i < 6; i++)
             {
-                if (OpenClipboard(IntPtr.Zero)) return true;
+                if (OpenClipboard(owner)) return true;
                 Thread.Sleep(8);
             }
             return false;
         }
 
-        // Explicit safe allowlist: avoids calling GetClipboardData on arbitrary Electron/Office
-        // delay-rendered OLE formats (which can trigger synchronous WM_RENDERFORMAT hangs).
-        private static ClipboardSnapshot CaptureClipboardSnapshot()
+        private static bool OpenClipboardForRestoreWithRetry(IntPtr owner, int deadlineTick)
         {
-            var snap = new ClipboardSnapshot();
-            bool hasImage = false;
-            uint[] safeFormats = new[] { CF_UNICODETEXT, CF_HDROP, CfPreferredDropEffect, CF_DIBV5, CF_DIB, CfPng, CfRtf };
-            if (!OpenClipboardWithRetry()) return null;
-            try
+            int delay = 8;
+            while (unchecked(deadlineTick - Environment.TickCount) > 0)
             {
-                hasImage = IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5);
-                snap.HasTextOrFiles = IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_HDROP);
-                if (hasImage && !snap.HasTextOrFiles && IsClipboardFormatAvailable(CF_BITMAP))
-                {
-                    IntPtr hBmp = GetClipboardData(CF_BITMAP);
-                    if (hBmp != IntPtr.Zero)
-                    {
-                        try
-                        {
-                            using (var img = Image.FromHbitmap(hBmp))
-                            {
-                                snap.FallbackBitmap = new Bitmap(img);
-                                snap.HasContent = true;
-                            }
-                        }
-                        catch { }
-                    }
-                }
-                foreach (uint fmt in safeFormats)
-                {
-                    if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) continue;
-                    // For image-only clipboards we already captured pixel-exact Bitmap via pure Win32 CF_BITMAP above
-                    if (snap.FallbackBitmap != null && !snap.HasTextOrFiles && (fmt == CF_DIB || fmt == CF_DIBV5)) continue;
-                    snap.HasContent = true;
-                    IntPtr hData = GetClipboardData(fmt);
-                    if (hData == IntPtr.Zero) continue;
-                    ulong size = GlobalSize(hData).ToUInt64();
-                    if (size == 0 || size > 32UL * 1024UL * 1024UL) continue;
-                    IntPtr ptr = GlobalLock(hData);
-                    if (ptr == IntPtr.Zero) continue;
-                    try
-                    {
-                        var bytes = new byte[(int)size];
-                        Marshal.Copy(ptr, bytes, 0, bytes.Length);
-                        snap.Formats.Add(new KeyValuePair<uint, byte[]>(fmt, bytes));
-                    }
-                    finally
-                    {
-                        GlobalUnlock(hData);
-                    }
-                }
+                if (OpenClipboard(owner)) return true;
+                int remaining = unchecked(deadlineTick - Environment.TickCount);
+                if (remaining <= 0) break;
+                Thread.Sleep(Math.Min(delay, remaining));
+                delay = Math.Min(160, delay * 2);
             }
-            finally
-            {
-                CloseClipboard();
-            }
-            return snap;
-        }
-
-        private static void SetClipboardBytes(uint fmt, byte[] bytes)
-        {
-            if (bytes == null || bytes.Length == 0) return;
-            IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
-            if (hMem == IntPtr.Zero) return;
-            IntPtr ptr = GlobalLock(hMem);
-            if (ptr == IntPtr.Zero)
-            {
-                GlobalFree(hMem);
-                return;
-            }
-            try
-            {
-                Marshal.Copy(bytes, 0, ptr, bytes.Length);
-            }
-            finally
-            {
-                GlobalUnlock(hMem);
-            }
-            if (SetClipboardData(fmt, hMem) == IntPtr.Zero)
-            {
-                GlobalFree(hMem);
-            }
-        }
-
-        private static byte[] BitmapToDibBytes(Bitmap src)
-        {
-            if (src == null) return null;
-            int w = src.Width;
-            int h = src.Height;
-            if (w <= 0 || h <= 0) return null;
-            // Convert to canonical 32bpp RGB bottom-up BI_RGB DIB (40-byte BITMAPINFOHEADER + BGRA pixels)
-            // Pure Win32 CF_DIB avoids WinForms OleSetClipboard COM server hangs in console STA processes.
-            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
-            {
-                using (var g = Graphics.FromImage(bmp))
-                {
-                    g.DrawImageUnscaled(src, 0, 0);
-                }
-                int stride = w * 4;
-                int headerSize = 40;
-                int imgSize = stride * h;
-                var dib = new byte[headerSize + imgSize];
-                Buffer.BlockCopy(BitConverter.GetBytes(headerSize), 0, dib, 0, 4);     // biSize
-                Buffer.BlockCopy(BitConverter.GetBytes(w), 0, dib, 4, 4);              // biWidth
-                Buffer.BlockCopy(BitConverter.GetBytes(h), 0, dib, 8, 4);              // biHeight (positive = bottom-up)
-                Buffer.BlockCopy(BitConverter.GetBytes((short)1), 0, dib, 12, 2);      // biPlanes
-                Buffer.BlockCopy(BitConverter.GetBytes((short)32), 0, dib, 14, 2);     // biBitCount
-                // biCompression = 0 (BI_RGB)
-                Buffer.BlockCopy(BitConverter.GetBytes(imgSize), 0, dib, 20, 4);       // biSizeImage
-
-                var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                try
-                {
-                    for (int y = 0; y < h; y++)
-                    {
-                        IntPtr srcRow = new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride);
-                        int dstOff = headerSize + (h - 1 - y) * stride;
-                        Marshal.Copy(srcRow, dib, dstOff, stride);
-                    }
-                }
-                finally
-                {
-                    bmp.UnlockBits(bd);
-                }
-                return dib;
-            }
-        }
-
-        private static void RestoreClipboardSnapshot(ClipboardSnapshot snap)
-        {
-            if (snap == null) return;
-            if (snap.FallbackBitmap != null && !snap.HasTextOrFiles)
-            {
-                byte[] dib = BitmapToDibBytes(snap.FallbackBitmap);
-                if (dib != null && OpenClipboardWithRetry())
-                {
-                    try
-                    {
-                        EmptyClipboard();
-                        SetClipboardBytes(CF_DIB, dib);
-                    }
-                    finally
-                    {
-                        CloseClipboard();
-                    }
-                }
-                return;
-            }
-            if (!OpenClipboardWithRetry()) return;
-            try
-            {
-                EmptyClipboard();
-                foreach (var kv in snap.Formats)
-                {
-                    SetClipboardBytes(kv.Key, kv.Value);
-                }
-            }
-            finally
-            {
-                CloseClipboard();
-            }
+            return false;
         }
 
         private static bool TryPasteTextViaClipboard(string text, int pasteSettleMs)
         {
-            if (IsFocusedControlPasswordOrConsole()) return false;
-            using (var snap = CaptureClipboardSnapshot())
+            if (text == null) throw new OperationCanceledException("input_clipboard_text");
+            if (text.IndexOf('\0') >= 0) throw new OperationCanceledException("input_clipboard_nul");
+            string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
+            if (IsFocusedControlPasswordOrConsole())
             {
-                if (snap == null) return false;
-                string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
-                byte[] utf16 = Encoding.Unicode.GetBytes(normalized + "\0");
-                byte[] zeroDword = new byte[4];
+                if (normalized.Contains("\n")) throw new OperationCanceledException("input_clipboard_format");
+                return false;
+            }
+            // EmptyClipboard with a NULL OpenClipboard owner can make
+            // SetClipboardData fail. Use a message-only HWND for this transaction.
+            var owner = new NativeWindow();
+            try
+            {
+                owner.CreateHandle(new CreateParams { Parent = new IntPtr(-3) });
+                if (owner.Handle == IntPtr.Zero) throw new OperationCanceledException("input_clipboard_owner");
+                using (var saved = new ClipboardSnapshot())
+                using (var temporary = new ClipboardSnapshot())
+                {
+                    byte[] zeroDword = new byte[4];
+                    if (CfExcludeMonitor == 0 || CfCanHistory == 0 || CfCanCloud == 0)
+                        throw new OperationCanceledException("input_clipboard_privacy");
+                    temporary.Add(CfExcludeMonitor, zeroDword);
+                    temporary.Add(CfCanHistory, zeroDword);
+                    temporary.Add(CfCanCloud, zeroDword);
+                    temporary.Add(CF_UNICODETEXT, Encoding.Unicode.GetBytes(normalized + "\0"));
 
-                if (!OpenClipboardWithRetry()) return false;
-                uint seqAfterSet = 0;
-                try
-                {
-                    EmptyClipboard();
-                    SetClipboardBytes(CF_UNICODETEXT, utf16);
-                    if (CfExcludeMonitor != 0) SetClipboardBytes(CfExcludeMonitor, zeroDword);
-                    if (CfCanHistory != 0) SetClipboardBytes(CfCanHistory, zeroDword);
-                    if (CfCanCloud != 0) SetClipboardBytes(CfCanCloud, zeroDword);
-                }
-                finally
-                {
-                    CloseClipboard();
-                    seqAfterSet = GetClipboardSequenceNumber();
-                }
-
-                try
-                {
-                    SendKeyCombo("ctrl+v");
-                    Thread.Sleep(Math.Max(20, pasteSettleMs));
-                }
-                finally
-                {
-                    if (GetClipboardSequenceNumber() == seqAfterSet)
+                    uint sequence;
+                    if (!OpenClipboardWithRetry(owner.Handle))
+                        throw new OperationCanceledException("input_clipboard_busy");
+                    try
                     {
-                        RestoreClipboardSnapshot(snap);
+                        CheckTakeover();
+                        if (!saved.Capture())
+                        {
+                            // The Unicode fallback sends a literal Enter for LF.
+                            // Avoid turning multi-line paste into multiple submits.
+                            if (normalized.Contains("\n")) throw new OperationCanceledException("input_clipboard_format");
+                            return false;
+                        }
+                        CheckTypeTarget();
+                        if (!EmptyClipboard()) throw new OperationCanceledException("input_clipboard_clear");
+                        try
+                        {
+                            if (!temporary.Publish(false)) throw new OperationCanceledException("input_clipboard_write");
+                            sequence = GetClipboardSequenceNumber();
+                            if (sequence == 0) throw new OperationCanceledException("input_clipboard_sequence");
+                        }
+                        catch
+                        {
+                            saved.Restore();
+                            throw;
+                        }
                     }
+                    finally { CloseClipboard(); }
+
+                    // Windows may synthesize clipboard formats during CloseClipboard,
+                    // advancing the sequence while leaving our owner unchanged.
+                    sequence = GetClipboardSequenceNumber();
+                    try
+                    {
+                        if (sequence == 0) throw new OperationCanceledException("input_clipboard_sequence");
+                        CheckTypeTarget();
+                        if (GetClipboardOwner() != owner.Handle || sequence != GetClipboardSequenceNumber())
+                            throw new OperationCanceledException("input_clipboard_changed");
+                        SendClipboardPaste(owner.Handle, sequence);
+                        Thread.Sleep(Math.Max(20, pasteSettleMs));
+                        CheckTakeover();
+                    }
+                    finally
+                    {
+                        int restoreDeadline = unchecked(Environment.TickCount + 1500);
+                        if (!OpenClipboardForRestoreWithRetry(owner.Handle, restoreDeadline))
+                            throw new OperationCanceledException("input_clipboard_restore");
+                        try
+                        {
+                            // Compare after acquiring the lock, even after retries.
+                            // A concurrent copy belongs to the user. Never clear it.
+                            // If the post-close read failed we never pasted. The
+                            // private owner HWND still identifies our publication.
+                            if (GetClipboardOwner() != owner.Handle || (sequence != 0 && sequence != GetClipboardSequenceNumber()))
+                                throw new OperationCanceledException("input_clipboard_changed");
+                            saved.Restore(restoreDeadline);
+                        }
+                        finally { CloseClipboard(); }
+                    }
+                    return true;
                 }
-                return true;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { throw new OperationCanceledException("input_clipboard_failed", ex); }
+            finally { if (owner.Handle != IntPtr.Zero) owner.DestroyHandle(); }
+        }
+
+        private static void SendClipboardPaste(IntPtr owner, uint sequence)
+        {
+            try
+            {
+                SendTracked(new[] { MakeKeyInput(VK_CONTROL, false) });
+                // Recheck after Ctrl-down. Clipboard ownership can change in the
+                // gap between the pre-paste check and the actual V keystroke.
+                CheckTakeover();
+                if (sequence == 0 || GetClipboardOwner() != owner || GetClipboardSequenceNumber() != sequence)
+                    throw new OperationCanceledException("input_clipboard_changed");
+                SendTracked(new[] { MakeKeyInput((ushort)'V', false) });
+                SendTracked(new[] { MakeKeyInput((ushort)'V', true) });
+            }
+            finally
+            {
+                // Release tracked synthetic keys before the caller starts its
+                // potentially slow clipboard restore retry loop. Ownership checks
+                // inside ReleaseAllInputs preserve any physical takeover.
+                if (!ReleaseAllInputs()) throw new OperationCanceledException("input_release_failed");
             }
         }
 
         private static void SendTextRobust(string text, bool pressEnter, int pasteSettleMs)
         {
+            if (text == null) throw new OperationCanceledException("input_clipboard_text");
+            if (text.IndexOf('\0') >= 0) throw new OperationCanceledException("input_clipboard_nul");
+            if (IsFocusedControlPasswordOrConsole() && text.IndexOf('\n') >= 0)
+                throw new OperationCanceledException("input_clipboard_format");
+            CheckTypeTarget();
             IntPtr imeWnd;
             int prevImeOpen, prevConv;
             bool imeChanged = SuspendForegroundIme(out imeWnd, out prevImeOpen, out prevConv);
+            Exception primary = null;
             try
             {
                 if (!TryPasteTextViaClipboard(text, pasteSettleMs))
@@ -3504,20 +3854,22 @@ namespace SkydiveNative
                 }
                 if (pressEnter)
                 {
-                    // Re-assert IME closed right before Enter in case RichEdit/TSF re-synced after WM_PASTE
-                    if (imeWnd != IntPtr.Zero)
-                    {
-                        IntPtr tmp;
-                        SendMessageTimeout(imeWnd, WM_IME_CONTROL, new IntPtr(IMC_SETOPENSTATUS), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out tmp);
-                    }
+                    CheckTypeTarget();
+                    // A reopened IME may reflect a user change. Do not force it closed again.
                     Thread.Sleep(25);
+                    CheckTypeTarget();
                     SendKeyCombo("enter");
                     if (imeChanged) Thread.Sleep(35);
                 }
             }
+            catch (Exception ex) { primary = ex; throw; }
             finally
             {
-                if (imeChanged) RestoreForegroundIme(imeWnd, prevImeOpen, prevConv);
+                if (imeChanged)
+                {
+                    try { RestoreForegroundIme(imeWnd, prevImeOpen, prevConv); }
+                    catch { if (primary == null) throw; }
+                }
             }
         }
 
@@ -3526,6 +3878,7 @@ namespace SkydiveNative
             IntPtr imeWnd;
             int prevImeOpen, prevConv;
             bool imeChanged = SuspendForegroundIme(out imeWnd, out prevImeOpen, out prevConv);
+            Exception primary = null;
             try
             {
                 SendUnicodeTextRaw(text);
@@ -3533,9 +3886,14 @@ namespace SkydiveNative
                 // BEFORE synchronously restoring IME open status.
                 if (imeChanged) Thread.Sleep(25);
             }
+            catch (Exception ex) { primary = ex; throw; }
             finally
             {
-                if (imeChanged) RestoreForegroundIme(imeWnd, prevImeOpen, prevConv);
+                if (imeChanged)
+                {
+                    try { RestoreForegroundIme(imeWnd, prevImeOpen, prevConv); }
+                    catch { if (primary == null) throw; }
+                }
             }
         }
 
@@ -3556,7 +3914,7 @@ namespace SkydiveNative
                     enterInp[1].u.ki.wVk = 0x0D;
                     enterInp[1].u.ki.dwFlags = KEYEVENTF_KEYUP;
                     enterInp[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                    SendInput(2, enterInp, Marshal.SizeOf(typeof(INPUT)));
+                    SendTracked(enterInp);
                     if (pace) Thread.Sleep(1);
                     continue;
                 }
@@ -3569,7 +3927,7 @@ namespace SkydiveNative
                     pairInp[1].type = INPUT_KEYBOARD; pairInp[1].u.ki.wScan = low; pairInp[1].u.ki.dwFlags = KEYEVENTF_UNICODE; pairInp[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                     pairInp[2].type = INPUT_KEYBOARD; pairInp[2].u.ki.wScan = ch; pairInp[2].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP; pairInp[2].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                     pairInp[3].type = INPUT_KEYBOARD; pairInp[3].u.ki.wScan = low; pairInp[3].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP; pairInp[3].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                    SendInput(4, pairInp, Marshal.SizeOf(typeof(INPUT)));
+                    SendTracked(pairInp);
                     if (pace) Thread.Sleep(1);
                     continue;
                 }
@@ -3582,7 +3940,7 @@ namespace SkydiveNative
                 inp[1].u.ki.wScan = ch;
                 inp[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
                 inp[1].u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
-                SendInput(2, inp, Marshal.SizeOf(typeof(INPUT)));
+                SendTracked(inp);
                 if (pace) Thread.Sleep(1);
             }
         }
@@ -3630,14 +3988,27 @@ namespace SkydiveNative
             }
             if (vks.Count == 0) return;
 
-            int cbSize = Marshal.SizeOf(typeof(INPUT));
+            if (_nativeTakeover && vks.Count > 1)
+            {
+                // One OS submission avoids leaving Ctrl pressed for the
+                // duration of the inter-key sleeps while a user takes over.
+                var chord = new INPUT[vks.Count * 2];
+                for (int i = 0; i < vks.Count; ++i)
+                {
+                    chord[i] = MakeKeyInput(vks[i], false);
+                    chord[chord.Length - 1 - i] = MakeKeyInput(vks[i], true);
+                }
+                SendTracked(chord);
+                return;
+            }
+
             if (vks.Count == 1)
             {
                 // Separate key-down and key-up with a 28ms hold (~1.7 frames at 60fps) so frame-polled
                 // game engines (Unity/Unreal/DirectInput/XNA) reliably sample the key press.
-                SendInput(1, new[] { MakeKeyInput(vks[0], false) }, cbSize);
+                SendTracked(new[] { MakeKeyInput(vks[0], false) });
                 Thread.Sleep(28);
-                SendInput(1, new[] { MakeKeyInput(vks[0], true) }, cbSize);
+                SendTracked(new[] { MakeKeyInput(vks[0], true) });
                 return;
             }
 
@@ -3648,13 +4019,13 @@ namespace SkydiveNative
             {
                 modsDown[i] = MakeKeyInput(vks[i], false);
             }
-            SendInput((uint)modsDown.Length, modsDown, cbSize);
+            SendTracked(modsDown);
             Thread.Sleep(8);
 
             ushort mainVk = vks[vks.Count - 1];
-            SendInput(1, new[] { MakeKeyInput(mainVk, false) }, cbSize);
+            SendTracked(new[] { MakeKeyInput(mainVk, false) });
             Thread.Sleep(18);
-            SendInput(1, new[] { MakeKeyInput(mainVk, true) }, cbSize);
+            SendTracked(new[] { MakeKeyInput(mainVk, true) });
             Thread.Sleep(8);
 
             var modsUp = new INPUT[vks.Count - 1];
@@ -3662,7 +4033,7 @@ namespace SkydiveNative
             {
                 modsUp[i] = MakeKeyInput(vks[vks.Count - 2 - i], true);
             }
-            SendInput((uint)modsUp.Length, modsUp, cbSize);
+            SendTracked(modsUp);
         }
 
         private static ImageCodecInfo FindJpegCodec()
@@ -4221,6 +4592,8 @@ namespace SkydiveNative
             string s = Json.Serialize(obj);
             lock (StdoutLock)
             {
+                // Publish any already-latched stop before the response to act.
+                FlushPreempts();
                 Console.Out.WriteLine(s);
                 Console.Out.Flush();
             }

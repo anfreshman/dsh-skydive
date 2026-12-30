@@ -109,7 +109,7 @@ node bench/checkpoint-window-handoff.mjs
 
 内置 Windows、macOS 桥接收到完整输入行后才粘贴。自定义桥接可继续逐段输入。发现部分写入、确认丢失或画面过期时，引擎会停止这一批剩余操作并强制重新采屏。只有桥接明确表示未写入，且需要使用整段粘贴时，才可回退到完整输入。
 
-macOS 的人工鼠标事件与 Windows 的鼠标接管使用相同的暂停语义。旧回复取消后不能继续下发动作。接管期间排队的旧操作会被丢弃，恢复从新画面开始。Esc 与急停保留原来的结束行为。已进入原生桥接的动作仍需等待桥接返回，这轮没有改变原生输入钩子或实现真人键盘优先。
+macOS 的人工鼠标事件与 Windows 的鼠标接管使用相同的暂停语义。旧回复取消后不能继续下发动作。接管期间排队的旧操作会被丢弃，恢复从新画面开始。Esc 与急停保留原来的结束行为。已进入原生桥接的动作仍需等待桥接返回，Windows 可单独开启「键鼠优先接管（Windows 实验）」（nativeTakeover），让原生桥在合成输入期间检查真人键鼠事件。该选项默认关闭，macOS 暂不支持。
 
 「语音快速停止（实验）」默认关闭，对应 `voiceFastStop: true`。启用后，完整转写通过回声检查，再匹配「停止操作」「停止任务」「Stop Skydive」或「Stop the task」时可直接停止当前任务，无需等待语义模型。含引号、疑问或更多内容的句子仍交给原有语音处理流程。任务已被替换或恢复时，过期的停止指令会被忽略。该选项仍使用现有的语音结束检测和转写。
 
@@ -145,3 +145,29 @@ node --test test/interruptible-waits.test.mjs
 node bench/checkpoint-window-handoff.mjs --wait-takeover
 node bench/checkpoint-window-handoff.mjs --takeover
 ```
+
+## 语音微回合与排队动作保护
+
+「语音纠偏微回合（实验）」默认关闭，对应 `voiceMicroTurn: true`。收到改口后会合并短时间内的后续改口，取消旧模型答复，并中断本地等待、Dexter 回放和尚未完成的异步目标定位。随后强制采集新画面，在新一轮中重新规划。已经发往原生桥的操作仍等待确认，也会检查输入是否松开。过时但尚未下发的动作和旧回复中的 `done`、`fail`、`next`、`replan`、`recall` 不会继续生效。流式文字已写入一部分时会保留已确认前缀并要求重新核验。详细面板会显示最近一次改口的画面更新时间和首个动作返回时间，动作返回本身不代表界面结果已经核验。
+
+本轮还加固了 Windows 原生输入的释放和剪贴板事务。Ctrl 按下后会再次核验剪贴板归属与序列号，释放失败会阻止继续粘贴并返回 `input_release_failed`。输入法只在真实焦点控件、前台窗口和输入法目标均一致时暂时关闭，恢复前会再次复核归属并核对状态。无法确认恢复会使整段输入失败，界面提示先检查当前字段，避免把整段文字再次输入一遍。
+
+隔离验证结果如下。
+
+- `npm run test:isolated` 323/323 通过。
+- 语音微回合、等待中断、Dexter 归属、原生桥接关闭、检查点观察器、旧审计/重规划取消专项测试均通过。
+- 内存语音基准中，900 ms 旧回复尾延迟下，纠偏到正确按键的中位数从 974.15 ms 降到 30.33 ms，旧动作误发从 5/5 降到 0/5。无尾延迟下中位数为 74.28 ms 与 29.96 ms。
+- 新的 900 ms 等待中断基准中，关闭微回合时纠偏到按键的中位数为 802.39 ms，开启后为 1.30 ms。5/5 次均使用新画面 frameGen=2，开启时等待被打断，关闭时等待自然完成。
+- 无头 Chrome 18 次交互全部完成。改口时旧回复尚未到达的场景中，关闭微回合时误写 6/6，开启后 0/6。新增的“首个点击等待确认、旧批次后续动作已排队”场景中，旧动作误写从 3/3 降至 0/3，动作记录只包含已确认的首个点击和新回合动作。
+- Windows 输入接管内存模拟 64 项通过，新增输入法暂停/恢复、焦点变化和恢复失败路径。剪贴板保护内存模拟 34 项通过，包含 Ctrl 与 V 之间归属变化和释放失败。
+
+```sh
+node --test test/voice-micro-turn.test.mjs
+node bench/voice-micro-turn.mjs
+node bench/voice-wait-interrupt.mjs
+node bench/checkpoint-window-handoff.mjs --voice-micro-turn
+powershell -NoProfile -File bench/native-takeover.ps1
+powershell -NoProfile -File bench/clipboard-guard.ps1
+```
+
+这些结果来自内存替身和隔离无头 Chrome。真实 Windows 跨应用接管、真人键盘优先级、真实语音识别和生产模型延迟仍未验收，不能据此宣称与 OpenAI Skydive 达到同等水平。

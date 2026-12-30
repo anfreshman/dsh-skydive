@@ -1,7 +1,7 @@
 /**
  * Two isolated Chrome tabs, real browser focus/input/JPEG, modeled OS window
  * enumeration, activation delay and screen diff, scripted model. No native input.
- * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover] [chrome-or-edge-executable]
+ * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn] [chrome-or-edge-executable]
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -15,7 +15,8 @@ import { SkydiveEngine } from '../lib/engine.js'
 
 const takeover = process.argv.includes('--takeover')
 const waitTakeover = process.argv.includes('--wait-takeover')
-assert.ok(!(takeover && waitTakeover), 'Choose a single takeover experiment')
+const voiceMicro = process.argv.includes('--voice-micro-turn')
+assert.ok([takeover, waitTakeover, voiceMicro].filter(Boolean).length <= 1, 'Choose a single experiment')
 const browser = [process.argv.slice(2).find(arg => !arg.startsWith('--')),
   join(process.env.ProgramFiles || 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
@@ -162,7 +163,7 @@ class BrowserWindows extends EventEmitter {
     const changed = hash !== this.lastHash
     this.lastHash = hash
     this.captures++
-    this.frames.set(data, { ...snapshot, role: page.role })
+    this.frames.set(data, { ...snapshot, role: page.role, hash })
     this.viewport = snapshot
     return {
       ok: true, frameGen: 1, captureTs: Date.now(), hash, hammingDiff: changed ? 8 : 0,
@@ -407,11 +408,195 @@ async function checkTakeover(request, ackDelayMs, modelTailDelayMs, trial, inter
   }
 }
 
+// Isolated Chrome integration for the voiceMicroTurn experiment. The first
+// scripted model reply is held before any action, then a deterministic voice
+// steer asks for the right field. With the experiment enabled the engine must
+// abandon that reply and capture a fresh frame. The browser itself is real,
+// while voice recognition and model output remain scripted.
+async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false) {
+  const desktop = new BrowserWindows(request, 0)
+  const clicked = Promise.withResolvers()
+  const acknowledge = Promise.withResolvers()
+  const firstStream = Promise.withResolvers()
+  const oldTail = Promise.withResolvers()
+  const lateReply = Promise.withResolvers()
+  const frames = []
+  const marks = {}
+  let engine, timer, tailTimer
+  const run = async () => {
+    await desktop.initialize(trial)
+    const [source, destination] = desktop.pages
+    await desktop.activate(destination)
+    for (const page of desktop.pages) {
+      await desktop.evaluate(page, `(() => {
+        window.interactions = []
+        for (const kind of ['focusin', 'focusout', 'click', 'input']) {
+          document.addEventListener(kind, e => window.interactions.push({
+            kind, id: e.target.id || e.target.tagName, focus: document.activeElement.id,
+            ...(kind === 'input' ? {value: e.target.value} : {})
+          }), true)
+        }
+      })()`)
+    }
+    desktop.supportsStreamingType = false
+    const act = desktop.act.bind(desktop)
+    desktop.act = async payload => {
+      const result = await act(payload)
+      if (queued && payload.action === 'click' && !marks.clicked) {
+        marks.clicked = performance.now()
+        clicked.resolve()
+        await acknowledge.promise
+        marks.ack = performance.now()
+      }
+      if (payload.action === 'type') {
+        const acknowledgedAt = performance.now()
+        const state = await desktop.state(desktop.active)
+        const last = state.inputEvents.at(-1)
+        assert.equal(state.focus, last?.id)
+        assert.equal(last?.value, payload.text)
+        if (desktop.active === destination && last.id === 'code' && last.value === 'cedar') {
+          marks.corrected ??= acknowledgedAt
+        }
+      }
+      return result
+    }
+    engine = new SkydiveEngine({}, {
+      native: desktop, platform: 'win32',
+      config: { mode: 'external', ...(enabled ? { voiceMicroTurn: true } : {}),
+        maxActionsPerStep: 4, maxSteps: 4, showOverlayHud: false, prewarmOnLoad: false,
+        verifyBeforeDone: false, postActionSettleMs: 20, maxSettleWaitMs: 100, clickToTypeSettleMs: 0 },
+      async voiceInterpretImpl() { return JSON.stringify({ intent: 'steer', steer: '改到右边' }) },
+      async streamImpl({ turns, signal, onTextDelta }) {
+        const frame = desktop.frames.get(turns[0].jpegBuffer.toString('base64'))
+        assert.equal(frame?.role, 'destination')
+        const code = frame.controls.find(control => control.key === 'code')
+        const note = frame.controls.find(control => control.key === 'note')
+        frames.push({ step: turns[0].step, codeY: code.y, noteX: note.x, noteY: note.y, hash: frame.hash })
+        if (frames.length === 1) {
+          firstStream.resolve(signal)
+          await oldTail.promise // Deliberately ignore the abort and deliver obsolete actions.
+          marks.oldReply = performance.now()
+          // Trigger speculative movement separately so a stray move cannot
+          // escape detection just because it leaves no DOM focus/input event.
+          onTextDelta(`c ${note.x} ${note.y} `)
+          await Promise.resolve()
+          onTextDelta('\nt cedar\ndone left\n')
+          lateReply.resolve()
+        } else {
+          marks.freshReply = performance.now()
+          assert.match(turns[0].text, /LIVE_USER_VOICE.*改到右边/)
+          assert.notEqual(code.y, frames[0].codeY, 'The right control moved during the old reply')
+          onTextDelta('c #' + code.id + '\nt cedar\ndone right\n')
+        }
+        return { text: '' }
+      },
+    })
+    const started = await engine.start('Type cedar in the left field.')
+    const oldSignal = await Promise.race([firstStream.promise, started.promise.then(() => { throw new Error('No model call') })])
+    if (queued) {
+      // The full reply has returned. The browser already registered the click
+      // but the bridge hasn't acknowledged it, so typing is still queued.
+      oldTail.resolve()
+      await Promise.all([lateReply.promise, clicked.promise])
+      assert.equal((await desktop.state(destination)).focus, 'note')
+    }
+    await desktop.evaluate(destination, "document.getElementById('code').style.top = '280px'")
+    marks.start = performance.now()
+    const voice = await engine.handleVoiceText('改到右边')
+    assert.equal(voice.hotInjected, true)
+    if (queued) {
+      await sleep(120)
+      assert.equal(frames.length, 1)
+      assert.equal(desktop.captures, 1)
+      assert.deepEqual(desktop.dispatches.map(d => d.action), ['move', 'click'])
+      acknowledge.resolve()
+    } else {
+      assert.equal(oldSignal.aborted, enabled)
+      tailTimer = setTimeout(() => oldTail.resolve(), modelTailDelayMs)
+    }
+    const result = await started.promise
+    marks.complete = performance.now()
+    assert.equal(result.status, 'completed', result.summary)
+    await lateReply.promise
+    await sleep(0)
+    const [a, b] = await Promise.all([desktop.state(source), desktop.state(destination)])
+    const [sourceEvents, events] = await Promise.all(desktop.pages.map(page => desktop.evaluate(page, 'window.interactions')))
+    const expected = enabled ? [] : [{ id: 'note', value: 'cedar' }]
+    assert.deepEqual(a.inputEvents, [])
+    assert.deepEqual(b.inputEvents, [...expected, { id: 'code', value: 'cedar' }])
+    assert.deepEqual(b.values, { note: enabled ? '' : 'cedar', code: 'cedar' })
+    assert.equal(a.focused, false)
+    assert.equal(b.focused, true)
+    assert.equal(b.focus, 'code')
+    assert.deepEqual(sourceEvents, [])
+    const interaction = id => [
+      { kind: 'focusin', id, focus: id },
+      { kind: 'click', id, focus: id },
+      { kind: 'input', id, focus: id, value: 'cedar' },
+    ]
+    const oldClick = queued || !enabled
+    assert.deepEqual(desktop.dispatches, [
+      ...(oldClick ? ['move', 'click'] : []), ...(!enabled ? ['type'] : []), 'click', 'type',
+    ].map(action => ({ action, target: 'destination' })))
+    assert.deepEqual(events, [
+      ...(oldClick ? [...interaction('note').slice(0, enabled ? 2 : 3), { kind: 'focusout', id: 'note', focus: '' }] : []),
+      ...interaction('code'),
+    ])
+    assert.deepEqual(frames.map(frame => frame.step), enabled && !queued ? [1, 1] : [1, 2])
+    // This fixture hashes the active tab and field values, not layout or pixels.
+    // Moving the target alone cannot invalidate that hash.
+    assert.equal(frames[0].hash === frames[1].hash, enabled)
+    assert.ok(marks.start <= marks.freshReply && marks.freshReply <= marks.corrected && marks.corrected <= marks.complete)
+    if (queued) assert.ok(marks.oldReply <= marks.clicked && marks.clicked <= marks.start &&
+      marks.start <= marks.ack && marks.ack <= marks.freshReply)
+    else assert.ok(marks.start <= marks.oldReply)
+    if (enabled && modelTailDelayMs === 900) assert.ok(marks.complete < marks.oldReply)
+    else assert.ok(marks.oldReply <= marks.freshReply)
+    const elapsed = time => +(time - marks.start).toFixed(1)
+    return {
+      trial, enabled, modelTailDelayMs, status: result.status, frames, captures: desktop.captures,
+      phase: queued ? 'click-awaiting-ack' : 'before-reply', dispatches: desktop.dispatches,
+      ...(queued ? { clickMs: elapsed(marks.clicked), ackMs: elapsed(marks.ack) } : {}),
+      staleWrites: b.inputEvents.filter(event => event.id === 'note').length,
+      correctedWrites: b.inputEvents.filter(event => event.id === 'code').length,
+      correctionToWriteMs: elapsed(marks.corrected), oldReplyMs: elapsed(marks.oldReply),
+      freshReplyMs: elapsed(marks.freshReply), completedMs: elapsed(marks.complete),
+      hashScope: 'modeled tab and field values only; excludes layout and pixels',
+      values: b.values, inputEvents: b.inputEvents, interactions: events,
+      isolation: 'headless Chrome real JPEG/focus/input with scripted voice intent and model',
+    }
+  }
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Voice micro-turn trial timed out')), 12000)
+    })
+    return await Promise.race([run(), deadline])
+  } finally {
+    clearTimeout(timer)
+    clearTimeout(tailTimer)
+    acknowledge.resolve()
+    oldTail.resolve()
+    await engine?.dispose()
+    await desktop.close()
+  }
+}
+
 let connection
 try {
   connection = await connect()
   const rows = []
   for (let trial = 1; trial <= 3; trial++) {
+    if (voiceMicro) {
+      for (const delayMs of [0, 900]) {
+        for (const enabled of trial % 2 ? [false, true] : [true, false]) {
+          rows.push(await checkVoiceMicro(connection.request, enabled, trial, delayMs))
+        }
+      }
+      for (const enabled of trial % 2 ? [true, false] : [false, true]) {
+        rows.push(await checkVoiceMicro(connection.request, enabled, trial, 0, true))
+      }
+      continue
+    }
     if (waitTakeover) {
       for (const interruptible of trial % 2 ? [false, true] : [true, false]) {
         rows.push(await checkTakeover(connection.request, null, 0, trial, interruptible))
@@ -429,7 +614,7 @@ try {
     }
   }
   console.log(JSON.stringify(rows, null, 2))
-  if (!takeover && !waitTakeover) {
+  if (!takeover && !waitTakeover && !voiceMicro) {
     assert.ok(rows.every(row => row.status === 'completed' && row.independentSuccess && row.switches === 1))
     assert.ok(rows.every(row => !row.focus.source && row.focus.destination && row.focus.destinationControl === 'code'))
     assert.ok(rows.every(row => row.wrongWrites === (row.mode === 'fixed8' ? 1 : 0)))
