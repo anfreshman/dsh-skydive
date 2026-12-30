@@ -75,8 +75,8 @@ Or in **DeepSeek Harness Desktop**: open **Plugins → Add Plugin**, paste `gith
 git clone https://github.com/anfreshman/dsh-skydive.git
 cd dsh-skydive
 
-# 1. Run full test suite (62 cross-platform unit + integration + WAA adapter + memory/reflector/watch/overlay tests)
-npm test
+# 1. Run isolated tests. Use npm test on a dedicated desktop for native capture and overlays.
+npm run test:isolated
 
 # 2. Benchmark local screen capture + parallel UIA latency
 npm run bench

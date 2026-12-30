@@ -28,6 +28,7 @@
   ],
   "scripts": {
     "test": "node --test",
+    "test:isolated": "node --test --test-skip-pattern=\"/^Live (?:Windows|macOS)/\"",
     "bench": "node ./bin/dsh-skydive.js bench",
     "doctor": "node ./bin/dsh-skydive.js doctor",
     "build:native": "node ./bin/dsh-skydive.js build-native",

@@ -75,8 +75,8 @@ dsh plugin add github:anfreshman/dsh-skydive
 git clone https://github.com/anfreshman/dsh-skydive.git
 cd dsh-skydive
 
-# 1. 运行完整测试套件（62 项跨平台单测 + 集成 + WAA 适配器 + 记忆/自审/Watch/亚像素覆盖层测试）
-npm test
+# 1. 运行隔离测试。仅在专用桌面运行 npm test，其中包含原生采屏和覆盖层测试。
+npm run test:isolated
 
 # 2. 实测本机采屏 + 并行 UIA 耗时
 npm run bench
