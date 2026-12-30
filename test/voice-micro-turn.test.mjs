@@ -1,6 +1,135 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fixture } from '../bench/voice-micro-turn.mjs'
+import { exactVoiceDirection } from '../lib/voice.js'
+
+test('exactVoiceDirection admits only a complete direction correction', () => {
+  for (const [input, expected] of [
+    ['改到上边', '改到上边'], ['再改到下边。', '再改到下边'],
+    ['改到左边！', '改到左边'], ['<|zh|><|NEUTRAL|><|Speech|>改到右边', '改到右边'],
+  ]) assert.equal(exactVoiceDirection(input), expected)
+  for (const input of [
+    '', '改到右边吗', '别改到右边', '改到右边，然后提交', '“改到右边”',
+    '改成右边', '改到右边吧', '<|zh|>改到右边吗',
+  ]) assert.equal(exactVoiceDirection(input), '')
+})
+
+test('voiceFastDirection is opt-in and still replans with a fresh image', async () => {
+  const f = fixture({ enabled: true })
+  assert.equal(f.engine.getConfig().voiceFastDirection, false)
+  assert.equal(f.engine.updateConfig({ voiceFastDirection: 'true' }).voiceFastDirection, false)
+  f.engine.updateConfig({ voiceFastDirection: true })
+  let interpretations = 0
+  f.engine.voiceInterpretImpl = async () => {
+    interpretations++
+    return JSON.stringify({ intent: 'ignore' })
+  }
+  try {
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const voice = await f.engine.handleVoiceText('改到右边')
+    assert.equal(voice.routeMode, 'exact_voice_direction')
+    assert.equal(voice.intent, 'steer')
+    assert.equal(interpretations, 0)
+    assert.equal((await run.promise).status, 'completed')
+    assert.deepEqual(f.actions.map(action => action.combo), ['right'])
+    assert.equal(f.actions[0].expectedFrameGen, 2)
+  } finally {
+    f.tail.resolve('')
+    await f.engine.dispose()
+  }
+})
+
+test('voiceFastDirection keeps self-echo filtering ahead of local recognition', async () => {
+  const f = fixture({ enabled: true })
+  f.engine.updateConfig({ voiceFastDirection: true })
+  f.engine.recordSpokenReply('改到右边')
+  try {
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const voice = await f.engine.handleVoiceText('改到右边', { provider: 'sensevoice-local' })
+    assert.equal(voice.intent, 'self_echo')
+    assert.equal(f.engine.state.status, 'running')
+    assert.equal(f.calls.length, 1)
+    assert.deepEqual(f.actions, [])
+    f.tail.resolve('done original\n')
+    assert.equal((await run.promise).status, 'completed')
+  } finally {
+    f.tail.resolve('')
+    await f.engine.dispose()
+  }
+})
+
+test('fast directions cannot override a newer instruction or race an old queued key', { timeout: 2000 }, async () => {
+  const f = fixture({ enabled: true })
+  f.engine.updateConfig({ voiceFastDirection: true })
+  try {
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const target = f.engine.captureVoiceTarget()
+    f.tail.resolve('k left\ndone original\n')
+    const voice = f.engine.handleVoiceText('再改到上边。')
+    assert.equal(f.calls[0].signal.aborted, true)
+    assert.equal((await voice).routeMode, 'exact_voice_direction')
+    assert.equal((await f.engine.handleVoiceText('改到右边', { target })).intent, 'stale_voice')
+    assert.equal((await run.promise).status, 'completed')
+    assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+  } finally {
+    f.tail.resolve('')
+    await f.engine.dispose()
+  }
+})
+
+test('fast directions never resolve or skip a pending approval', { timeout: 2000 }, async () => {
+  const f = fixture({ enabled: true, prefix: 'confirm Send this message\n' })
+  f.engine.updateConfig({ voiceFastDirection: true })
+  const pending = Promise.withResolvers()
+  f.engine.on('event', () => {
+    if (f.engine.state.status === 'awaiting_approval') pending.resolve()
+  })
+  let calls = 0
+  f.engine.voiceInterpretImpl = () => {
+    calls++
+    return JSON.stringify({ intent: 'ignore' })
+  }
+  try {
+    const run = await f.engine.start('等待批准')
+    await pending.promise
+    const id = f.engine.state.pendingApproval.id
+    const voice = await f.engine.handleVoiceText('改到右边')
+    assert.equal(calls, 1)
+    assert.equal(voice.intent, 'ignore')
+    assert.equal(f.engine.state.status, 'awaiting_approval')
+    assert.equal(f.engine.state.pendingApproval.id, id)
+    assert.deepEqual(f.actions, [])
+    await f.engine.stop()
+    await run.promise
+  } finally {
+    f.tail.resolve('')
+    await f.engine.dispose()
+  }
+})
+
+test('compound direction instructions keep the semantic route', async () => {
+  const f = fixture({ enabled: true })
+  f.engine.updateConfig({ voiceFastDirection: true })
+  let interpretations = 0
+  f.engine.voiceInterpretImpl = async () => {
+    interpretations++
+    return JSON.stringify({ intent: 'steer', steer: '改到右边' })
+  }
+  try {
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    assert.equal((await f.engine.handleVoiceText('改到右边，然后确认')).intent, 'steer')
+    assert.equal(interpretations, 1)
+    assert.equal((await run.promise).status, 'completed')
+    assert.deepEqual(f.actions.map(action => action.combo), ['right'])
+  } finally {
+    f.tail.resolve('')
+    await f.engine.dispose()
+  }
+})
 
 test('voiceMicroTurn is opt-in and keeps legacy hot injection by default', async () => {
   const f = fixture()
