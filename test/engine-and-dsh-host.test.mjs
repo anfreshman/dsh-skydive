@@ -736,7 +736,7 @@ test('zoom_click and user-approved clicks omit stale captureTs guard while UIA(0
   await engine.dispose()
 })
 
-test('Engine resolves sel #id dropdown action to UIA coordinates and falls back when type_delta fails', async () => {
+test('Engine resolves sel #id dropdown action and falls back on an explicitly unsupported type_delta', async () => {
   const fakeNative = new FakeNative([
     {
       hammingDiff: 64,
@@ -764,7 +764,7 @@ test('Engine resolves sel #id dropdown action to UIA coordinates and falls back 
   fakeNative.act = async (payload) => {
     if (payload.action === 'type_delta') {
       fakeNative.actions.push(payload)
-      return { ok: false, error: 'stale_frame_gen' }
+      return { ok: false, error: 'atomic_paste_preferred' }
     }
     return origAct(payload)
   }
@@ -785,7 +785,7 @@ test('Engine resolves sel #id dropdown action to UIA coordinates and falls back 
   assert.equal(selAct.x, 446)
   assert.equal(selAct.y, 458)
   assert.equal(selAct.option, 'Platform-SRE')
-  // type_delta returned ok:false -> engine must fall back to full atomic type action!
+  // The bridge explicitly declined delta without typing anything.
   const fullType = fakeNative.actions.find((a) => a.action === 'type')
   assert.ok(fullType, 'expected fallback to full type action when type_delta fails')
   assert.equal(fullType.text, '备注内容')

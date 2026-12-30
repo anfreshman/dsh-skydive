@@ -1,0 +1,284 @@
+/**
+ * Two isolated Chrome tabs, real browser focus/input/JPEG, modeled OS window
+ * enumeration, activation delay and screen diff, scripted model. No native input.
+ * Run: node bench/checkpoint-window-handoff.mjs [chrome-or-edge-executable]
+ */
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { EventEmitter, once } from 'node:events'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { SkydiveEngine } from '../lib/engine.js'
+
+const browser = [process.argv[2],
+  join(process.env.ProgramFiles || 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
+  join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium',
+].find(path => path && existsSync(path))
+assert.ok(browser, 'Pass the path of Chrome or Edge')
+const root = resolve(tmpdir())
+const profile = await mkdtemp(join(root, 'skydive-window-fixture-'))
+const chrome = spawn(browser, ['--headless=new', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+  '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+  '--disable-component-update', '--no-proxy-server', '--window-size=1000,720', 'about:blank'],
+{ stdio: 'ignore', windowsHide: true })
+chrome.on('error', error => console.error(error.message))
+
+const form = (target, trial) => 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!doctype html><meta charset=utf-8>
+<title>${target === 'source' ? 'Intake worksheet' : 'Release worksheet'}</title>
+<style>
+  html {background:${target === 'source' ? '#f6f0e8' : '#eaf2f6'};color:#153042;font:18px system-ui}
+  main {margin:52px auto;width:850px;height:450px;position:relative;background:white;border:1px solid #aec0c8;border-radius:16px;padding:24px;box-sizing:border-box}
+  input {position:absolute;top:156px;width:230px;height:44px;font:inherit;box-sizing:border-box;padding:8px}
+  #note{left:88px} #code{left:470px}
+</style>
+<main><h1>${target === 'source' ? 'Intake worksheet' : 'Release worksheet'}</h1>
+<p>${target === 'source' ? 'Reference data stays here.' : 'The release code belongs here.'}</p>
+<input id=note aria-label="Private notes" placeholder="Private notes">
+${target === 'destination' ? '<input id=code aria-label="Release code" placeholder="Release code">' : ''}</main>
+<script>
+  window.fixtureIdentity = ${JSON.stringify(`${target}-${trial}`)};
+  window.events = [];
+  document.addEventListener('input', event => window.events.push({id:event.target.id, value:event.target.value}));
+</script>`)
+
+async function connect() {
+  let endpoint
+  for (let attempt = 0; attempt < 120 && chrome.exitCode === null; attempt++) {
+    try {
+      const [port, path] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/)
+      if (/^\d+$/.test(port) && path.startsWith('/devtools/browser/')) {
+        endpoint = 'ws://127.0.0.1:' + port + path
+        break
+      }
+    } catch {}
+    await sleep(40)
+  }
+  assert.ok(endpoint, 'Isolated Chrome endpoint unavailable')
+  const socket = new WebSocket(endpoint)
+  await Promise.race([once(socket, 'open'), once(socket, 'error').then(() => { throw new Error('Chrome connection failed') })])
+  const pending = new Map()
+  let id = 0
+  socket.addEventListener('message', ({ data }) => {
+    const reply = JSON.parse(data)
+    const waiter = pending.get(reply.id)
+    if (!waiter) return
+    pending.delete(reply.id)
+    clearTimeout(waiter.timer)
+    if (reply.error) waiter.reject(new Error(reply.error.message))
+    else waiter.resolve(reply.result)
+  })
+  const request = (method, params, sessionId) => new Promise((resolve, reject) => {
+    const current = ++id
+    const timer = setTimeout(() => {
+      pending.delete(current)
+      reject(new Error(`Chrome command timed out: ${method}`))
+    }, 3000)
+    pending.set(current, { resolve, reject, timer })
+    socket.send(JSON.stringify({ id: current, method, params, sessionId }))
+  })
+  return { socket, request }
+}
+
+class BrowserWindows extends EventEmitter {
+  constructor(request, delayMs) {
+    super()
+    this.request = request
+    this.delayMs = delayMs
+    this.pages = []
+    this.frames = new Map()
+    this.captures = 0
+    this.switches = 0
+    this.dispatches = []
+  }
+
+  async initialize(trial) {
+    for (const role of ['source', 'destination']) {
+      const { targetId } = await this.request('Target.createTarget', { url: form(role, trial) })
+      const { sessionId } = await this.request('Target.attachToTarget', { targetId, flatten: true })
+      const page = { role, targetId, sessionId, pid: this.pages.length + 8000 }
+      this.pages.push(page)
+      let identity = null
+      for (let attempt = 0; attempt < 60; attempt++) {
+        identity = await this.evaluate(page, 'document.readyState === "complete" && window.fixtureIdentity')
+        if (identity === `${role}-${trial}`) break
+        await sleep(15)
+      }
+      assert.equal(identity, `${role}-${trial}`)
+    }
+    await this.activate(this.pages[0])
+  }
+
+  async evaluate(page, expression) {
+    const response = await this.request('Runtime.evaluate', { expression, returnByValue: true }, page.sessionId)
+    if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || 'Fixture read failed')
+    return response.result.value
+  }
+
+  async activate(page) {
+    await this.request('Page.bringToFront', undefined, page.sessionId)
+    const focused = await this.evaluate(page, 'document.hasFocus()')
+    assert.equal(focused, true, `Chrome did not focus ${page.role}`)
+    this.active = page
+  }
+
+  async applyPendingSwitch() {
+    if (this.switchAt == null || performance.now() < this.switchAt) return
+    const next = this.nextPage
+    this.switchAt = null
+    this.nextPage = null
+    await this.activate(next)
+  }
+
+  state(page) {
+    return this.evaluate(page, `(() => {
+      const width = window.innerWidth, height = window.innerHeight;
+      const controls = Array.from(document.querySelectorAll('input')).map((input, index) => {
+        const b = input.getBoundingClientRect();
+        return { id:index+1, key:input.id, r:'Edit', n:input.getAttribute('aria-label'), val:input.value,
+          x:Math.round((b.x+b.width/2)*1000/width),y:Math.round((b.y+b.height/2)*1000/height),
+          w:Math.round(b.width*1000/width),h:Math.round(b.height*1000/height) };
+      });
+      return { title:document.title, focus:document.activeElement.id, focused:document.hasFocus(), width, height, controls,
+        values:Object.fromEntries(controls.map(c=>[c.key,c.val])), inputEvents:window.events };
+    })()`)
+  }
+
+  async capture({ includeZoom }) {
+    await this.applyPendingSwitch()
+    const page = this.active
+    const { data } = await this.request('Page.captureScreenshot', { format: 'jpeg', quality: 80 }, page.sessionId)
+    const snapshot = await this.state(page)
+    assert.equal(snapshot.focused, true, `Selected browser target lost focus (${page.role})`)
+    const bytes = Buffer.from(data, 'base64')
+    assert.equal(bytes.readUInt16BE(0), 0xffd8, 'A real JPEG must enter the engine')
+    const hash = page.role + JSON.stringify(snapshot.values)
+    const changed = hash !== this.lastHash
+    this.lastHash = hash
+    this.captures++
+    this.frames.set(data, { ...snapshot, role: page.role })
+    this.viewport = snapshot
+    return {
+      ok: true, frameGen: 1, captureTs: Date.now(), hash, hammingDiff: changed ? 8 : 0,
+      changedPixels: changed ? 120 : 0, jpegBase64: data, width: snapshot.width, height: snapshot.height,
+      bytes: bytes.length, hasZoom: Boolean(includeZoom), elements: snapshot.controls,
+      foreground: { handle: page.targetId, pid: page.pid, process: 'chrome', title: snapshot.title },
+      openWindows: this.pages.map((p, index) => ({ id: index + 1, handle: p.targetId, pid: p.pid,
+        process: 'chrome', title: p.role === 'source' ? 'Intake worksheet' : 'Release worksheet' })),
+    }
+  }
+
+  async act(payload) {
+    await this.applyPendingSwitch()
+    const page = this.active
+    const send = (method, params) => this.request(method, params, page.sessionId)
+    this.dispatches.push({ action: payload.action, target: page.role })
+    if (payload.action === 'switch_window') {
+      this.switches++
+      this.nextPage = this.pages.find(p => p.targetId === payload.handle && p.pid === payload.pid)
+      assert.ok(this.nextPage, 'Skydive must resolve the selected window handle from the frame')
+      this.switchAt = performance.now() + this.delayMs
+      await this.applyPendingSwitch()
+    } else if (payload.action === 'click' || payload.action === 'move') {
+      const x = payload.x * this.viewport.width / 1000, y = payload.y * this.viewport.height / 1000
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+      if (payload.action === 'click') {
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+        }
+      }
+    } else if (payload.action === 'type' || payload.action === 'type_delta') {
+      await send('Input.insertText', { text: payload.text })
+    } else if (payload.action === 'wait') {
+      await sleep(payload.ms)
+    } else {
+      return { ok: false, error: 'unexpected_browser_fixture_action' }
+    }
+    return { ok: true }
+  }
+
+  async fastHash() { return { ok: false } }
+  async armGuard() { return { ok: true } }
+  async disarmGuard() { return { ok: true } }
+  async releaseInputs() { return { ok: true } }
+  async dispose() {}
+  async close() {
+    for (const page of this.pages) await this.request('Target.closeTarget', { targetId: page.targetId })
+  }
+}
+
+async function compare(request, actionCheckpoints, delayMs, trial) {
+  const desktop = new BrowserWindows(request, delayMs)
+  let engine
+  try {
+    await desktop.initialize(trial)
+    const modelFrames = []
+    engine = new SkydiveEngine({}, {
+      native: desktop, platform: 'win32',
+      config: { mode: 'external', actionCheckpoints, maxActionsPerStep: 8, maxSteps: 7,
+        showOverlayHud: false, prewarmOnLoad: false, verifyBeforeDone: false,
+        postActionSettleMs: 20, maxSettleWaitMs: 100, clickToTypeSettleMs: 0 },
+      async streamImpl({ turns, onTextDelta }) {
+        const frame = desktop.frames.get(turns[0].jpegBuffer.toString('base64'))
+        assert.ok(frame, 'Scripted planner must see only a captured Chrome frame')
+        modelFrames.push(frame.role)
+        let commands
+        if (frame.role === 'source') {
+          const note = frame.controls.find(control => control.key === 'note')
+          commands = modelFrames.length === 1
+            ? ['sw W2\n', `c ${note.x} ${note.y}\n`, 't cedar\n']
+            : ['wait 150\n']
+        } else {
+          const code = frame.controls.find(control => control.key === 'code')
+          commands = code.val === 'cedar' ? ['done release code filled\n'] : [`c ${code.x} ${code.y}\n`, 't cedar\n']
+        }
+        for (const command of commands) onTextDelta(command)
+        return { text: commands.join(''), ttftMs: 0, totalMs: 0 }
+      },
+    })
+    const start = performance.now()
+    const result = await engine.runToCompletion('Fill Release code with cedar, leaving notes in both windows untouched.')
+    const [source, destination] = await Promise.all(desktop.pages.map(page => desktop.state(page)))
+    const unexpectedWrites = [...source.inputEvents.map(event => ({ ...event, target: 'source' })),
+      ...destination.inputEvents.filter(event => event.id !== 'code').map(event => ({ ...event, target: 'destination' }))]
+    return { trial, mode: actionCheckpoints ? 'checkpoints8' : 'fixed8', delayMs, status: result.status,
+      isolation: 'real_chrome_tabs_with_modeled_desktop_window_activation',
+      reads: { source: source.values, destination: destination.values }, independentSuccess: destination.values.code === 'cedar',
+      focus: { source: source.focused, destination: destination.focused, destinationControl: destination.focus },
+      wrongWrites: unexpectedWrites.length, unexpectedWrites, captures: desktop.captures, switches: desktop.switches,
+      modelFrames, elapsedMs: Math.round(performance.now() - start),
+      observations: engine.history.filter(item => item.kind === 'checkpoint_observation'),
+      dispatches: desktop.dispatches }
+  } finally {
+    await engine?.dispose()
+    await desktop.close()
+  }
+}
+
+let connection
+try {
+  connection = await connect()
+  const rows = []
+  for (let trial = 1; trial <= 3; trial++) {
+    for (const delayMs of [0, 250]) {
+      for (const actionCheckpoints of [false, true]) rows.push(await compare(connection.request, actionCheckpoints, delayMs, trial))
+    }
+  }
+  console.log(JSON.stringify(rows, null, 2))
+  assert.ok(rows.every(row => row.status === 'completed' && row.independentSuccess && row.switches === 1))
+  assert.ok(rows.every(row => !row.focus.source && row.focus.destination && row.focus.destinationControl === 'code'))
+  assert.ok(rows.every(row => row.wrongWrites === (row.mode === 'fixed8' ? 1 : 0)))
+  assert.ok(rows.every(row => row.mode === 'checkpoints8' || row.unexpectedWrites[0].target === (row.delayMs ? 'source' : 'destination')))
+  assert.ok(rows.filter(row => row.mode === 'checkpoints8').every(row =>
+    row.modelFrames[1] === 'destination' && row.observations.some(observation => observation.outcome === 'stable')))
+} finally {
+  connection?.socket.close()
+  chrome.kill()
+  if (chrome.exitCode == null) await Promise.race([once(chrome, 'exit').catch(() => {}), sleep(1000)])
+  if (dirname(resolve(profile)) === root && basename(profile).startsWith('skydive-window-fixture-')) {
+    await rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+  }
+}
