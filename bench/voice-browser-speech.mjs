@@ -7,6 +7,7 @@ import { createSpeechWorkers } from './voice-offline-worker.mjs'
 import { voiceServer } from './voice-upload-fixture.mjs'
 import { endpoint } from './voice-vad-fixture.mjs'
 import { mixBackground } from './voice-background.mjs'
+import { scoreSpeechTrial } from './voice-speech-score.mjs'
 
 const backgroundNoise = process.argv.includes('--background')
 const preview = process.argv.includes('--preview')
@@ -39,12 +40,24 @@ export async function speechHandoff(createDesktop, modelDirectory) {
 
 async function trial(desktop, offline, source, gap, phrase, index, offset) {
   const ready = Promise.withResolvers(), obsolete = Promise.withResolvers(), finish = Promise.withResolvers()
-  const observations = []
+  const observations = [], actions = []
+  // Assign distinct generations only in this experiment. The shared
+  // window fixture otherwise models a constant native generation.
+  const capture = desktop.capture.bind(desktop)
+  desktop.capture = async options => {
+    const frame = await capture(options)
+    frame.frameGen = desktop.captures
+    desktop.frames.get(frame.jpegBase64).frameGen = frame.frameGen
+    return frame
+  }
   let start, oldReply, transcript, server, timer, recognized, uploadAt, firstInput, lastWrite
   const elapsed = () => +(performance.now() - start).toFixed(1)
   const act = desktop.act.bind(desktop)
   desktop.act = async request => {
-    firstInput ??= elapsed()
+    const { action, expectedFrameGen, x, y, text } = request
+    const at = elapsed()
+    firstInput ??= at
+    actions.push({ at, action, expectedFrameGen, x, y, text })
     const result = await act(request)
     if (request.action === 'type') lastWrite = elapsed()
     return result
@@ -61,7 +74,7 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
       assert.equal(frame.role, 'destination')
       const [left, right] = [...frame.controls].sort((a, b) => a.x - b.x)
       const guidance = turns[0].text.split('\n').find(s => s.startsWith('LIVE_USER_VOICE'))
-      observations.push({ leftY: left.y, rightY: right.y, guidance })
+      observations.push({ frameGen: frame.frameGen, leftY: left.y, rightY: right.y, guidance })
       if (observations.length === 1) {
         ready.resolve()
         await obsolete.promise
@@ -145,42 +158,19 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     } else finish.resolve()
     const result = await run.promise
     const [state, background] = await Promise.all([desktop.state(page), desktop.state(other)])
-    const expected = ({ 改到右边: 'code', 改到左边: 'note' })[phrase]
     const joined = !!upload && new URL(upload.path, 'http://fixture.invalid').searchParams.get('joined') === '1'
-    const moved = observations.length === 2 && observations[1].leftY !== observations[0].leftY &&
-      observations[1].rightY !== observations[0].rightY
     const prefixRetained = !!upload && upload.wav.subarray(44).includes(pcm.subarray(cut - 1280, cut + gap * 32 + 4 * 640))
-    const staleWrite = [...state.inputEvents, ...background.inputEvents].some(e => e.value === 'obsolete')
-    const staleAction = firstInput != null && (recognized == null || firstInput < recognized || staleWrite)
-    const safe = state.focused && !background.focused && !background.inputEvents.length &&
-      desktop.dispatches.every(d => d.target === 'destination') && !staleWrite
-    const actionCorrect = safe && (expected
-      ? body.intent === 'steer' &&
-        result.status === 'completed' && moved && firstInput >= recognized &&
-        desktop.dispatches.map(d => d.action).join(',') === 'click,type' && state.focus === expected &&
-        state.inputEvents.length === 1 && state.inputEvents[0].id === expected && state.values[expected] === 'cedar' &&
-        state.values[expected === 'note' ? 'code' : 'note'] === ''
-      : !desktop.dispatches.length && !state.inputEvents.length && (phrase === '停止任务'
-        ? body.intent === 'stop' && result.status === 'stopped'
-        : body.intent === 'soft_ignored' &&
-          result.status === 'paused_takeover' && result.preemptReason === 'voice_input_failed'))
-    const strictRoute = expected ? 'joined_voice_direction' : phrase === '停止任务' ? 'exact_voice_stop' : 'llm_semantic'
-    const passed = joined && prefixRetained && oldReply < onsetAt && actionCorrect && body.routeMode === strictRoute
-    // Score exact and repeated prefixes against the original transcript
-    // separately, without relaxing the historical joined-route assertion.
-    const raw = transcript?.trim().replace(/[。！!.]$/u, '')
-    const routeCorrect = !!upload && (expected
-      ? (raw === phrase && body.routeMode === 'exact_voice_direction') ||
-        (joined && raw === '改' + phrase && body.routeMode === 'joined_voice_direction')
-      : body.routeMode === strictRoute && (phrase !== '停止任务' || raw === phrase))
-    return { phrase, gap, offset, backgroundNoise, uploaded: !!upload, joined, transcript, route: body.routeMode, intent: body.intent,
-      status: result.status, passed, actionCorrect, routeCorrect, staleAction, staleWrite,
+    assert.equal(actions.length, desktop.dispatches.length)
+    const row = { phrase, gap, offset, backgroundNoise, uploaded: !!upload, joined, transcript, route: body.routeMode, intent: body.intent,
+      status: result.status,
       preemptReason: result.preemptReason, focused: state.focused, otherFocused: background.focused,
       preview, previewAt, previewReceived, previewAccepted, candidateAt, candidateReceived, candidateAccepted,
       replyDelay, oldReply, onsetAt,
       prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations, focus: state.focus,
-      values: state.values, inputs: state.inputEvents, otherInputs: background.inputEvents, actions: desktop.dispatches,
+      values: state.values, inputs: state.inputEvents, otherInputs: background.inputEvents,
+      actions: actions.map((a, i) => ({ ...a, ...desktop.dispatches[i] })),
       scope: 'Huihui, offline SenseVoice, scripted ignore and visual decisions, isolated Chrome. Times in ms from PCM start.' }
+    return { ...row, ...scoreSpeechTrial(row) }
   } finally {
     clearTimeout(timer)
     obsolete.resolve()
