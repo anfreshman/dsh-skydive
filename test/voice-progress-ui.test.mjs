@@ -10,15 +10,19 @@ const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf
 
 // Run the whole client against an in-memory DSH host. Provide a synthetic
 // AudioContext, hook storage, and a surface for the pet's HTML and handlers.
-async function setup(t, { offline = false, nativePet = false } = {}) {
+async function setup(t, { offline = false, nativePet = false, split = false } = {}) {
   const f = fixture({ enabled: true })
   const { engine } = f
   engine.updateConfig({ voiceInputHold: true, voiceOnsetHold: true, voiceFastDirection: true })
+  if (split) {
+    engine.updateConfig({ voiceEarlyGuard: true, voiceSplitOnset: true })
+    engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'ignore' })
+  }
   const run = await engine.start('选择左边')
   await f.ready
   const speech = Promise.withResolvers(), recognizing = Promise.withResolvers()
   const http = voiceServer(engine, () => { recognizing.resolve(); return speech.promise })
-  const listeners = [], requests = [], buttons = new Map()
+  const listeners = [], requests = [], buttons = new Map(), directionButtons = new Map(), confirmations = []
   const changes = []
   const audio = { connect() {}, disconnect() {} }
   const host = {
@@ -68,10 +72,15 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
         if (nativePet) engine.updatePetUi(body)
         return { json: async () => ({ ok: true, nativePet }) }
       }
+      if (path === '/skydive/voice/confirm-direction') {
+        confirmations.push({ method: options.method, ...JSON.parse(options.body) })
+      }
       requests.push(path)
       if (offline && path.includes('/onset')) throw new Error('offline')
       if (path.includes('/onset')) return { ok: true, json: async () => ({ ok: true, held: false }) } // Delivered manually.
-      const res = await http.post(path, Buffer.from(options.body))
+      // Continuous synthetic PCM does not generate a join marker by itself.
+      const url = split && path.includes('/voice/utterance') ? path + '&joined=1' : path
+      const res = await http.post(url, Buffer.from(options.body))
       return { ok: true, json: async () => res.body }
     },
   }
@@ -84,6 +93,9 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
       if (tag === 'button' && children[0] === '高级参数/外部端点 ▼') advanced = props.onClick
       if (tag === 'input' && props?.type === 'checkbox') return props
       if (tag === 'label' && children[1]?.startsWith?.('提前一帧等待插话')) preview = children[0]
+      if (tag === 'button' && props?.['aria-label']?.startsWith?.('改到')) {
+        directionButtons.set(props['aria-label'], props.onClick)
+      }
       return children.flat(Infinity).join(' ')
     },
     useCallback: fn => fn, useRef: () => ({}),
@@ -99,6 +111,7 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
     idx = 0
     flush = undefined
     preview = undefined
+    directionButtons.clear()
     const output = ui.SkydiveConsoleSection()
     first = false
     return output
@@ -125,14 +138,21 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
   const samples = Float32Array.from({ length: 320 * 36 }, (_, i) =>
     i >= 320 * 24 && i % 320 < 240 ? 0.22 * Math.sin(i * Math.PI / 16) : 0)
   audio.onaudioprocess({ inputBuffer: { getChannelData: () => samples } })
-  assert.match(requests[0], /\/voice\/onset/)
+  const onset = requests.find(path => path.includes('/voice/onset'))
+  assert.ok(onset)
   if (!nativePet) engine.updatePetUi({ speaking: true, listening: true })
   return { ...f, speech, recognizing: recognizing.promise, post: http.post, publish, frame,
     changes, advanced: () => advanced(), preview: () => { render(); return preview },
     expire: () => deadline?.(),
     displays: () => [host.innerHTML, render(), Object.values(engine._buildDesktopPetPayload()).join(' ')],
     flush: surface => surface === 'pet' ? buttons.get('#sd-pet-flushclick') : flush,
-    host, requests, done: run.promise }
+    host, requests, onset, confirmations,
+    direction(surface, direction) {
+      if (surface === 'console') return directionButtons.get('改到' + direction + '边并继续')
+      const selector = '#sd-pet-direction-' + ['左', '右', '上', '下'].indexOf(direction)
+      return host.querySelector(selector) ? buttons.get(selector + 'click') : undefined
+    },
+    done: run.promise }
 }
 
 test('preview setting follows the early guard, saves just its flag and is disabled with Dexter', async t => {
@@ -252,3 +272,33 @@ test('pause shows the failure and release warning even over an older reply', { t
   f.publish({ ...engine.getSnapshot(), summary: '<模拟窗口>' })
   assert.match(f.host.innerHTML, /&lt;模拟窗口&gt;/)
 })
+
+for (const surface of ['pet', 'console']) {
+  test(surface + ' confirms a direction only for an eligible voice pause', { timeout: 4000 }, async t => {
+    const f = await setup(t, { split: true })
+    for (const value of f.displays().slice(0, 2)) assert.doesNotMatch(value, /核对画面后，选方向并继续/)
+    assert.equal(f.direction(surface, '上'), undefined)
+    assert.equal((await f.post(f.onset)).body.held, true)
+    f.flush(surface)()
+    await f.recognizing
+    f.tail.resolve('k left\ndone obsolete\n')
+    f.speech.resolve('摆到左边。')
+    const paused = await f.done
+    assert.equal(paused.status, 'paused_takeover')
+    assert.ok(paused.voiceDirectionScope)
+    await tick()
+    for (const value of f.displays().slice(0, 2)) {
+      assert.match(value, /核对画面后，选方向并继续/)
+    }
+    const confirm = f.direction(surface, '上')
+    assert.equal(typeof confirm, 'function')
+    await confirm()
+    assert.deepEqual(f.confirmations, [{ method: 'POST', scope: paused.voiceDirectionScope, direction: '上' }])
+    const resumed = await f.engine._runPromise
+    assert.equal(resumed.status, 'completed')
+    assert.equal(resumed.voiceDirectionScope, '')
+    await tick()
+    for (const value of f.displays().slice(0, 2)) assert.doesNotMatch(value, /核对画面后，选方向并继续/)
+    assert.equal(f.direction(surface, '上'), undefined)
+  })
+}

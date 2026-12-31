@@ -11,6 +11,7 @@ import { scoreSpeechTrial } from './voice-speech-score.mjs'
 
 const backgroundNoise = process.argv.includes('--background')
 const preview = process.argv.includes('--preview')
+const confirmDirection = process.argv.includes('--confirm-direction')
 const replyArg = process.argv.find(arg => arg.startsWith('--reply-delay='))
 if (replyArg) assert.match(replyArg, /^--reply-delay=([0-9]|[1-9][0-9]|1[0-9]{2})$/, 'Reply delay must be 0–199 ms')
 const replyDelay = replyArg ? Number(replyArg.split('=')[1]) : 70
@@ -50,7 +51,7 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     desktop.frames.get(frame.jpegBase64).frameGen = frame.frameGen
     return frame
   }
-  let start, oldReply, transcript, server, timer, recognized, uploadAt, firstInput, lastWrite
+  let start, oldReply, transcript, server, timer, recognized, uploadAt, firstInput, lastWrite, confirmedAt
   const elapsed = () => +(performance.now() - start).toFixed(1)
   const act = desktop.act.bind(desktop)
   desktop.act = async request => {
@@ -73,7 +74,8 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
       const frame = desktop.frames.get(turns[0].jpegBuffer.toString('base64'))
       assert.equal(frame.role, 'destination')
       const [left, right] = [...frame.controls].sort((a, b) => a.x - b.x)
-      const guidance = turns[0].text.split('\n').find(s => s.startsWith('LIVE_USER_VOICE'))
+      const guidance = turns[0].text.split('\n').find(s => s.startsWith(
+        confirmedAt == null ? 'LIVE_USER_VOICE' : 'HUMAN_TAKEOVER_NACK:'))
       observations.push({ frameGen: frame.frameGen, leftY: left.y, rightY: right.y, guidance })
       if (observations.length === 1) {
         ready.resolve()
@@ -83,7 +85,9 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
         await finish.promise
         onTextDelta('done stale\n')
       } else {
-        const target = guidance?.endsWith('"改到右边"') ? right : guidance?.endsWith('"改到左边"') ? left : null
+        const direction = confirmedAt == null ? guidance?.match(/"改到([左右])边"$/u)?.[1]
+          : guidance?.match(/^HUMAN_TAKEOVER_NACK: User intervened manually and says: "改到([左右])边"\./u)?.[1]
+        const target = direction === '右' ? right : direction === '左' ? left : null
         if (target) onTextDelta('c #' + target.id + '\nt cedar\ndone corrected\n')
         else onTextDelta('done missing guidance\n')
       }
@@ -166,11 +170,54 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
       preemptReason: result.preemptReason, focused: state.focused, otherFocused: background.focused,
       preview, previewAt, previewReceived, previewAccepted, candidateAt, candidateReceived, candidateAccepted,
       replyDelay, oldReply, onsetAt,
-      prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations, focus: state.focus,
+      prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations: observations.slice(), focus: state.focus,
       values: state.values, inputs: state.inputEvents, otherInputs: background.inputEvents,
       actions: actions.map((a, i) => ({ ...a, ...desktop.dispatches[i] })),
       scope: 'Huihui, offline SenseVoice, scripted ignore and visual decisions, isolated Chrome. Times in ms from PCM start.' }
-    return { ...row, ...scoreSpeechTrial(row) }
+    const scored = { ...row, ...scoreSpeechTrial(row) }
+    const direction = phrase.match(/^改到([左右])边$/u)?.[1]
+    if (!confirmDirection || !direction || !scored.safePause) return scored
+
+    // The simulated user knows the intended direction. Never use the ASR
+    // text as confirmation or count assisted success toward first-pass scores.
+    const recovery = { simulatedUser: true, direction, passed: false }
+    scored.recovery = recovery
+    if (!result.voiceDirectionScope) {
+      recovery.error = 'missing_scope'
+      return scored
+    }
+    // Move both controls again during the pause. A cached recognition-time
+    // frame must not be sufficient to locate the field after confirmation.
+    await desktop.evaluate(page, "document.querySelectorAll('input').forEach(e => e.style.top = '220px')")
+    const before = desktop.captures
+    confirmedAt = elapsed()
+    const response = await server.post('/skydive/voice/confirm-direction',
+      Buffer.from(JSON.stringify({ scope: result.voiceDirectionScope, direction })))
+    const resumed = await engine._runPromise
+    const [after, otherAfter] = await Promise.all([desktop.state(page), desktop.state(other)])
+    assert.equal(actions.length, desktop.dispatches.length)
+    const evidence = {
+      status: resumed.status, focused: after.focused, otherFocused: otherAfter.focused,
+      focus: after.focus, values: after.values, inputs: after.inputEvents, otherInputs: otherAfter.inputEvents,
+      actions: actions.map((a, i) => ({ ...a, ...desktop.dispatches[i] })),
+      observations: observations.slice(row.observations.length),
+    }
+    const { staleClick, staleType, staleWrite, staleAction } = scoreSpeechTrial({
+      ...row, ...evidence, observations, recognized: confirmedAt,
+    })
+    const expected = direction === '右' ? 'code' : 'note'
+    const [fresh] = evidence.observations
+    const freshFrame = evidence.observations.length === 1 && fresh.frameGen > before &&
+      fresh.leftY !== row.observations[0].leftY && fresh.rightY !== row.observations[0].rightY
+    const passed = response.body.ok === true && resumed.status === 'completed' && freshFrame && !staleAction &&
+      evidence.actions.map(a => a.action).join(',') === 'click,type' &&
+      evidence.actions.every(a => a.expectedFrameGen === fresh.frameGen && a.target === 'destination') &&
+      after.focused && !otherAfter.focused && !otherAfter.inputEvents.length && after.focus === expected &&
+      after.inputEvents.length === 1 && after.inputEvents[0].id === expected && after.inputEvents[0].value === 'cedar' &&
+      after.values[expected] === 'cedar' && after.values[expected === 'code' ? 'note' : 'code'] === ''
+    Object.assign(recovery, evidence, { confirmedAt, firstInput, lastWrite, accepted: response.body.ok === true,
+      freshFrame, staleClick, staleType, staleWrite, staleAction, passed })
+    return scored
   } finally {
     clearTimeout(timer)
     obsolete.resolve()

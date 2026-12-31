@@ -602,7 +602,7 @@ async function repeatTask(t, texts, config = {}) {
     interpreted.push(prompt)
     return JSON.stringify({ intent: 'ignore' })
   }
-  const { post, dispose } = voiceServer(f.engine, async () => texts.shift())
+  const { post, dispose } = voiceServer(f.engine, typeof texts === 'function' ? texts : async () => texts.shift())
   t.after(dispose)
   const run = await f.engine.start('选择右边')
   await f.ready
@@ -659,6 +659,115 @@ for (const mode of ['ordinary', 'legacy', 'voiceFastDirection', 'voiceSplitOnset
     assert.ok(!f.actions.some(a => a.combo === 'up'))
   })
 }
+
+async function manualDirectionPause(t, transcript = '摆到左边。') {
+  const f = await repeatTask(t, [transcript])
+  const url = f.path + '&joined=1'
+  assert.equal(f.engine.voiceDirectionScope(), '')
+  assert.equal((await f.post(url)).body.held, true)
+  f.tail.resolve('k enter\ndone obsolete\n')
+  const { body } = await f.post(url.replace('/onset', '/utterance'))
+  assert.equal(body.intent, 'soft_ignored')
+  const result = await f.done
+  assert.equal(result.status, 'paused_takeover')
+  assert.equal(result.preemptReason, 'voice_input_failed')
+  assert.deepEqual(f.actions, [])
+  const confirm = (scope, direction) => f.post('/skydive/voice/confirm-direction',
+    Buffer.from(JSON.stringify({ scope, direction })))
+  return { ...f, scope: result.voiceDirectionScope, confirm }
+}
+
+test('manual direction accepts one explicit correction on a fresh frame', options, async t => {
+  const f = await manualDirectionPause(t)
+  assert.ok(f.scope)
+  assert.equal((await f.confirm(undefined, '上')).status, 409)
+  assert.equal((await f.confirm(f.scope + '_old', '上')).status, 409)
+  assert.equal((await f.confirm(f.scope, '上\nk enter')).status, 400)
+  assert.equal(f.engine.voiceDirectionScope(), f.scope)
+  assert.deepEqual(f.actions, [])
+  f.engine.streamImpl = async req => {
+    f.calls.push(req)
+    const text = 'k up\ndone corrected\n'
+    req.onTextDelta(text)
+    return { text }
+  }
+  const responses = await Promise.all([f.confirm(f.scope, '上'), f.confirm(f.scope, '上')])
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 409])
+  assert.equal((await f.engine._runPromise).status, 'completed')
+  assert.equal(f.engine.voiceDirectionScope(), '')
+  assert.equal((await f.confirm(f.scope, '下')).status, 409)
+  assert.equal(f.calls.length, 2)
+  const turn = f.calls[1].turns[0]
+  assert.equal(turn.jpegBuffer.toString(), 'frame-2')
+  assert.match(turn.text, /HUMAN_TAKEOVER_NACK:.*"改到上边"/)
+  assert.doesNotMatch(turn.text, /LIVE_USER_VOICE|摆到左边/)
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['up', 2]])
+})
+
+test('manual direction stays unavailable after toggling the feature off and on', options, async t => {
+  const f = await manualDirectionPause(t, '改造左边。')
+  assert.ok(f.scope)
+  f.engine.updateConfig({ voiceFastDirection: false })
+  f.engine.updateConfig({ voiceFastDirection: true })
+  assert.equal(f.engine.voiceDirectionScope(), '')
+  assert.equal((await f.confirm(f.scope, '上')).status, 409)
+  assert.deepEqual(f.actions, [])
+})
+
+test('manual direction is hidden for an unrelated joined greeting', options, async t => {
+  const f = await manualDirectionPause(t, '你好')
+  assert.equal(f.scope, '')
+  assert.equal((await f.confirm(f.scope, '上')).status, 409)
+  assert.deepEqual(f.actions, [])
+})
+
+for (const latestDirection of [true, false]) {
+  test('manual direction follows the newer joined recording even if it finishes first, direction=' + latestDirection, options, async t => {
+    const first = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const direction = '摆到左边。', greeting = '你好'
+    let calls = 0
+    const f = await repeatTask(t, async () => {
+      if (++calls > 1) return latestDirection ? direction : greeting
+      started.resolve()
+      return first.promise
+    })
+    const earlier = f.path + '&joined=1'
+    const later = onsetUrl('v2_' + Date.now() + '_later', f.engine.voiceOnsetScope()) + '&joined=1'
+    for (const url of [earlier, later]) assert.equal((await f.post(url)).body.held, true)
+    f.tail.resolve('k enter\ndone obsolete\n')
+    const oldUpload = f.post(earlier.replace('/onset', '/utterance'))
+    await started.promise
+    assert.equal((await f.post(later.replace('/onset', '/utterance'))).body.intent, 'soft_ignored')
+    assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+    assert.equal(f.engine.voiceDirectionScope(), '')
+    first.resolve(latestDirection ? greeting : direction)
+    assert.equal((await oldUpload).body.intent, 'soft_ignored')
+    const result = await f.done
+    assert.equal(result.status, 'paused_takeover')
+    assert.equal(Boolean(result.voiceDirectionScope), latestDirection)
+    assert.deepEqual(f.actions, [])
+  })
+}
+
+test('manual direction stays hidden until input release and after release failure', options, async t => {
+  const f = await repeatTask(t, ['摆到左边。'])
+  const releasing = Promise.withResolvers(), released = Promise.withResolvers()
+  f.engine.native.disarmGuard = async () => { releasing.resolve(); return released.promise }
+  const url = f.path + '&joined=1'
+  assert.equal((await f.post(url)).body.held, true)
+  f.tail.resolve('k enter\ndone obsolete\n')
+  const upload = f.post(url.replace('/onset', '/utterance'))
+  await releasing.promise
+  assert.equal(f.engine.voiceDirectionScope(), '')
+  released.resolve({ ok: false })
+  assert.equal((await upload).body.intent, 'soft_ignored')
+  const result = await f.done
+  assert.equal(result.status, 'paused_takeover')
+  assert.ok(result.inputReleaseWarning)
+  assert.equal(result.voiceDirectionScope, '')
+  assert.deepEqual(f.actions, [])
+})
 
 for (const echo of ['改改到右边', '改到右前方']) {
   test('joined direction checks raw and repaired text for echo: ' + echo, options, async t => {
