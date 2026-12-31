@@ -8,7 +8,7 @@ const voiceSource = client.slice(client.indexOf('function encodePcm16Wav('), cli
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
 // Simulated 20 ms frames use the real client VAD, pre-roll and encoder.
-export async function endpoint(pcm, snapshot, onStart, paced = false) {
+export async function endpoint(pcm, snapshot, onStart, paced = false, { onSync, flushAfterMs } = {}) {
   const uploads = []
   const node = { connect() {}, disconnect() {} }
   const sandbox = {
@@ -21,7 +21,11 @@ export async function endpoint(pcm, snapshot, onStart, paced = false) {
       close() {}
     } },
     async fetch(path, options) {
-      if (path.includes('/voice/onset?')) await onStart(path)
+      if (path.includes('/voice/onset?')) {
+        const { status, body } = await onStart(path)
+        return { ok: status === 200, json: async () => body }
+      }
+      if (path.endsWith('/pet/sync')) await onSync?.(path, options.body)
       if (path.includes('/voice/utterance')) uploads.push({ wav: Buffer.from(options.body), path })
       return { ok: true, json: async () => ({ ok: true, intent: 'ignore' }) }
     },
@@ -36,6 +40,10 @@ export async function endpoint(pcm, snapshot, onStart, paced = false) {
     const frame = new Int16Array(320)
     if (i >= 0) frame.set(samples.subarray(i, i + 320))
     sandbox.feed(frame)
+    if (flushAfterMs != null && i + 320 === samples.length + flushAfterMs * 16) {
+      assert.equal(voice.flushNow(), true)
+      assert.equal(voice.getState().listening, true)
+    }
     if (paced && uploads.length) break
   }
   voice.stop()

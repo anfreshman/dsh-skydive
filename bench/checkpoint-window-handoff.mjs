@@ -424,10 +424,10 @@ const tone = Buffer.from(Int16Array.from({ length: 25 * 320 },
 // steer asks for the right field. With the experiment enabled the engine must
 // abandon that reply and capture a fresh frame. The browser itself is real,
 // while voice recognition and model output remain scripted.
-async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false, fault = '') {
-  // Losing both notifications leaves only the WAV upload as a barrier.
+async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false, fault = '', flushAfterMs = null) {
+  // Losing both routes leaves only the WAV upload as a barrier.
   // Check the actual timing below before attributing a write to either phase.
-  const holdBeforeUpload = enabled && fault !== 'both-lost'
+  const holdBeforeUpload = enabled && fault !== 'all-lost'
   const duringAsr = onsetRace && modelTailDelayMs > 1000
   const expectStaleWrite = !holdBeforeUpload && !duringAsr
   // In the direction race both arms use micro-turns. Only the local
@@ -545,17 +545,31 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     if (onsetRace) {
       server = voiceServer(engine, transcribe)
       let onset
-      const attempts = []
+      const attempts = [], syncs = []
       const { path, wav } = await endpoint(tone, engine.getSnapshot(), url => {
         attempts.push(url)
         marks.onset ??= performance.now()
-        if (fault === 'both-lost') throw new Error('Notification lost')
+        if (fault === 'both-lost' || fault === 'all-lost') throw new Error('Notification lost')
+        if (fault === 'both-stalled') return new Promise(() => {})
+        if (fault === 'bad-ack') return { status: 200, body: { ok: true } }
         if (attempts.length === 1 && fault === 'lost') throw new Error('First notification lost')
         if (attempts.length === 1 && fault === 'stalled') return new Promise(() => {})
         marks.delivered = performance.now()
         onset = server.post(url)
         return onset
-      }, true)
+      }, true, { flushAfterMs, onSync(url, payload) {
+        syncs.push(JSON.parse(payload).voiceOnset)
+        if (fault === 'all-lost') throw new Error('Sync lost')
+        marks.delivered = performance.now()
+        onset = server.post(url, Buffer.from(payload))
+        return onset
+      } })
+      marks.syncs = syncs.length
+      assert.equal(syncs.length, Number(['both-lost', 'both-stalled', 'bad-ack', 'all-lost'].includes(fault)))
+      if (syncs.length) {
+        const query = new URL(path, 'http://fixture.invalid').searchParams
+        assert.deepEqual(syncs[0], { turn: query.get('turn'), scope: query.get('scope'), cancel: false })
+      }
       assert.equal(Boolean(onset), holdBeforeUpload)
       if (holdBeforeUpload) assert.equal((await onset).body.held, true)
       marks.attempts = attempts.length
@@ -680,7 +694,7 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       trial, enabled, modelTailDelayMs, status: result.status, frames, captures: desktop.captures,
       phase: onsetRace ? (duringAsr ? 'asr' : modelTailDelayMs < 500 ? 'speaking' : 'hangover')
         : queued ? 'click-awaiting-ack' : 'before-reply', dispatches: desktop.dispatches,
-      ...(onsetRace && { fault, attempts: marks.attempts, deliveredMs: elapsed(marks.delivered),
+      ...(onsetRace && { fault, flushAfterMs, syncs: marks.syncs, attempts: marks.attempts, deliveredMs: elapsed(marks.delivered),
         onsetMs: elapsed(marks.onset), uploadMs: elapsed(marks.upload),
         staleWriteMs: elapsed(marks.staleWrite), asrStartMs: elapsed(marks.asrStart), asrEndMs: elapsed(marks.asrEnd),
         uploadToWriteMs: +(marks.corrected - marks.upload).toFixed(1), focus: b.focus, voiceIntent: voice.intent }),
@@ -728,9 +742,14 @@ try {
         for (const fault of ['lost', 'stalled']) {
           rows.push(await checkVoiceMicro(connection.request, true, trial, 350, false, fault))
         }
-        for (const delayMs of [350, 1100]) {
-          rows.push(await checkVoiceMicro(connection.request, true, trial, delayMs, false, 'both-lost'))
+        for (const fault of ['both-lost', 'all-lost']) {
+          for (const delayMs of [350, 1100]) {
+            rows.push(await checkVoiceMicro(connection.request, true, trial, delayMs, false, fault))
+          }
         }
+        rows.push(await checkVoiceMicro(connection.request, true, trial, 420, false, 'both-stalled'))
+        rows.push(await checkVoiceMicro(connection.request, true, trial, 350, false, 'bad-ack'))
+        rows.push(await checkVoiceMicro(connection.request, true, trial, 250, false, '', 120))
       }
       continue
     }

@@ -49,7 +49,7 @@ async function setup(t) {
       if (path.endsWith('/status')) return { json: async () => ({ ok: true, nativePet: false, snapshot: engine.getSnapshot() }) }
       if (path.endsWith('/pet/sync')) return { json: async () => ({ ok: true, nativePet: false }) }
       requests.push(path)
-      if (path.includes('/onset')) return { ok: true } // Deliver manually after checking local speech.
+      if (path.includes('/onset')) return { ok: true, json: async () => ({ ok: true, held: false }) } // Delivered manually.
       const res = await http.post(path, Buffer.from(options.body))
       return { ok: true, json: async () => res.body }
     },

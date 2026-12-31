@@ -45,7 +45,9 @@ async function fixture(enabled, scope = '', respond) {
         turn: url.searchParams.get('turn'), body: options.body,
         scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
       })
-      if (respond && url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) return respond(calls.length)
+      if (url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) {
+        return respond ? respond(calls.length) : acknowledgement(true)
+      }
       return { ok: true, json: async () => ({ ok: true, warmed: true, intent: 'ignore' }) }
     },
   }
@@ -68,6 +70,10 @@ async function fixture(enabled, scope = '', respond) {
     }
   }
   return { calls, voice, pause, speak, expire }
+}
+
+function acknowledgement(held) {
+  return { ok: true, json: async () => ({ ok: true, held }) }
 }
 
 function warmup(call, phase, turn = call.turn) {
@@ -111,25 +117,68 @@ test('speech onset spans mid-sentence silence and retains original scope until u
   utterance(calls[1], calls[0].turn, phraseFrames + 17 + 8 + 24)
 })
 
-for (const fault of ['lost', 'stalled', 'server error']) {
-  test('retry ' + fault + ' onset only once, preserving the exact recording', async () => {
+for (const fault of ['lost', 'stalled', 'server error', 'malformed JSON', 'missing held', 'wrong type', 'rejected', 'stalled body']) {
+  test('retry ' + fault + ' onset once, then sync the same recording without audio', async () => {
     const { calls, pause, expire } = await fixture(false, 'active', () => {
       if (fault === 'lost') throw new Error('transport offline')
       if (fault === 'stalled') return new Promise(() => {})
+      if (fault === 'malformed JSON') return { ok: true, json: async () => JSON.parse('<html>') }
+      if (fault === 'missing held') return acknowledgement(undefined)
+      if (fault === 'wrong type') return acknowledgement('true')
+      if (fault === 'rejected') return { ok: true, json: async () => ({ ok: false, held: true }) }
+      if (fault === 'stalled body') return { ok: true, json: () => new Promise(() => {}) }
       return { ok: false, status: 503 }
     })
     await new Promise(resolve => setImmediate(resolve))
-    assert.equal(calls.length, fault === 'stalled' ? 1 : 2)
+    assert.equal(calls.length, fault.startsWith('stalled') ? 1 : 3)
     expire()
     expire()
     await new Promise(resolve => setImmediate(resolve))
-    assert.equal(calls.length, 2)
-    assert.deepEqual(calls[1], calls[0])
-    pause(24)
     assert.equal(calls.length, 3)
-    utterance(calls[2], calls[0].turn, phraseFrames + 24)
+    assert.deepEqual(calls[1], calls[0])
+    assert.equal(calls[2].path, '/skydive/pet/sync')
+    assert.deepEqual(JSON.parse(calls[2].body), {
+      voiceOnset: { turn: calls[0].turn, scope: 'active', cancel: false },
+    })
+    pause(24)
+    assert.equal(calls.length, 4)
+    utterance(calls[3], calls[0].turn, phraseFrames + 24)
   })
 }
+
+for (const end of ['ack', 'stop', 'upload', 'scope change']) {
+  test('no backup after a stalled first attempt and ' + end, async () => {
+    const response = Promise.withResolvers()
+    const { calls, voice, expire } = await fixture(false, 'active', n =>
+      n === 1 ? response.promise : new Promise(() => {}))
+    expire()
+    assert.equal(calls.length, 2)
+    if (end === 'stop') voice.stop()
+    if (end === 'upload') voice.flushNow()
+    if (end === 'scope change') voice.setVoiceSnapshot({ voiceOnsetScope: 'next' })
+    if (end === 'ack') response.resolve(acknowledgement(false))
+    else response.reject(new Error('late failure'))
+    await new Promise(resolve => setImmediate(resolve))
+    expire()
+    assert.equal(calls.filter(c => c.path.endsWith('/sync')).length, 0)
+  })
+}
+
+test('late failure cannot advance the second deadline and stop cancels the backup once', async () => {
+  const response = Promise.withResolvers()
+  const { calls, voice, expire } = await fixture(false, 'active', n =>
+    n === 1 ? response.promise : new Promise(() => {}))
+  expire()
+  response.reject(new Error('timeout'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 2)
+  expire()
+  voice.stop()
+  voice.stop()
+  const syncs = calls.filter(c => c.path.endsWith('/sync'))
+  assert.deepEqual(syncs.map(c => JSON.parse(c.body).voiceOnset), [false, true].map(cancel =>
+    ({ turn: calls[0].turn, scope: 'active', cancel })))
+})
 
 for (const end of ['ack', 'stop', 'upload', 'scope change']) {
   test('no late onset retry after ' + end, async () => {
@@ -138,7 +187,7 @@ for (const end of ['ack', 'stop', 'upload', 'scope change']) {
     if (end === 'stop') voice.stop()
     if (end === 'upload') voice.flushNow()
     if (end === 'scope change') voice.setVoiceSnapshot({ voiceOnsetScope: 'next' })
-    if (end === 'ack') response.resolve({ ok: true })
+    if (end === 'ack') response.resolve(acknowledgement(true))
     else response.reject(new Error('delayed failure'))
     await new Promise(resolve => setImmediate(resolve))
     expire()

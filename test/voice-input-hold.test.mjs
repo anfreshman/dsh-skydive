@@ -94,6 +94,134 @@ test('onset progress distinguishes recording, recognition and a fresh-screen han
   assert.deepEqual(f.actions.map(a => a.combo), ['up'])
 })
 
+function syncRecording(post, turn, scope, cancel = false) {
+  return post('/skydive/pet/sync', Buffer.from(JSON.stringify({ voiceOnset: { turn, scope, cancel } })))
+}
+
+for (const first of ['onset', 'sync']) {
+  test(first + ' arriving first creates exactly one hold, late copies cannot restart it', options, async t => {
+    const f = setup(t)
+    f.engine.updateConfig({ voiceOnsetHold: true })
+    const asr = Promise.withResolvers(), pending = Promise.withResolvers()
+    const { post, dispose } = voiceServer(f.engine, () => { asr.resolve(); return pending.promise })
+    t.after(dispose)
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const scope = f.engine.voiceOnsetScope(), id = 'v2_' + Date.now() + '_copies'
+    const url = onsetUrl(id, scope)
+    const register = mode => mode === 'onset' ? post(url) : syncRecording(post, id, scope)
+    const original = f.engine.beginVoiceInputHold.bind(f.engine)
+    let holds = 0
+    f.engine.beginVoiceInputHold = (...args) => { holds++; return original(...args) }
+    assert.equal((await register(first)).body.held, true)
+    assert.equal((await register('sync')).body.held, false)
+    assert.equal((await register('onset')).body.held, false)
+    f.tail.resolve('k left\ndone stale\n')
+    const wav = post(url.replace('/onset', '/utterance'))
+    await asr.promise
+    assert.equal((await register('sync')).body.held, false)
+    assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recognizing')
+    assert.equal(holds, 1)
+    assert.deepEqual(f.actions, [])
+    pending.resolve('改到上边')
+    assert.equal((await wav).body.intent, 'steer')
+    assert.equal((await run.promise).status, 'completed')
+    assert.deepEqual(f.actions.map(x => x.combo), ['up'])
+  })
+}
+
+test('sync validates scope and expiry, honors cancellation and never mutates the pet', options, async t => {
+  const f = setup(t)
+  f.engine.updateConfig({ voiceOnsetHold: true })
+  const { post, dispose } = voiceServer(f.engine, () => assert.fail('unexpected ASR'))
+  t.after(dispose)
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const scope = f.engine.voiceOnsetScope(), id = 'v2_' + Date.now() + '_cancel'
+  const original = { ...f.engine._petUi }
+  for (const [turn, epoch] of [[id, 'wrong'], ['bad', scope], [null, scope],
+    ['v2_' + (Date.now() - 33000) + '_late', scope]]) {
+    assert.equal((await syncRecording(post, turn, epoch)).body.held, false)
+  }
+  await syncRecording(post, id, scope, true)
+  assert.equal((await post(onsetUrl(id, scope))).body.held, false)
+  assert.equal((await syncRecording(post, id, scope)).body.held, false)
+  assert.equal(f.engine.getSnapshot().voiceInputPending, false)
+  const next = id + '_next'
+  assert.equal((await syncRecording(post, next, scope)).body.held, true)
+  await syncRecording(post, next, 'wrong', true)
+  assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recording')
+  assert.deepEqual(f.engine._petUi, original)
+  await syncRecording(post, next, scope, true)
+  f.tail.resolve('k left\ndone stale\n')
+  assert.equal((await run.promise).preemptReason, 'voice_input_failed')
+  assert.deepEqual(f.actions, [])
+})
+
+test('a different scope cannot consume a recording id or cancel a live hold', options, async t => {
+  const f = setup(t)
+  f.engine.updateConfig({ voiceOnsetHold: true })
+  let transcriptions = 0
+  const { post, dispose } = voiceServer(f.engine, () => { transcriptions++; return '改到上边' })
+  t.after(dispose)
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const scope = f.engine.voiceOnsetScope(), id = 'v2_' + Date.now() + '_scope'
+  const wrong = onsetUrl(id, 'wrong')
+  const wrongWav = wrong.replace('/onset', '/utterance')
+  await syncRecording(post, id, 'wrong', true)
+  await post(wrong + '&cancel=1')
+  assert.equal((await post(wrongWav)).body.intent, 'stale_voice')
+  assert.equal((await syncRecording(post, id, scope)).body.held, true)
+  assert.equal((await post(wrongWav)).body.intent, 'stale_voice')
+  assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recording')
+  f.tail.resolve('k left\ndone stale\n')
+  assert.equal((await post(onsetUrl(id, scope).replace('/onset', '/utterance'))).body.intent, 'steer')
+  assert.equal(transcriptions, 1)
+  assert.equal((await run.promise).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+})
+
+test('overlapping recordings stay paused through the last ignored voice and fresh capture', options, async t => {
+  const f = setup(t)
+  f.engine.updateConfig({ voiceOnsetHold: true })
+  f.engine.voiceInterpretImpl = async () => JSON.stringify({ intent: 'ignore' })
+  const pending = [Promise.withResolvers(), Promise.withResolvers()]
+  const started = [Promise.withResolvers(), Promise.withResolvers()]
+  let count = 0
+  const { post, dispose } = voiceServer(f.engine, () => {
+    started[count].resolve()
+    return pending[count++].promise
+  })
+  t.after(dispose)
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const scope = f.engine.voiceOnsetScope(), id = 'v2_' + Date.now() + '_overlap'
+  const phase = () => f.engine.getSnapshot().voiceProgress?.phase
+  const phases = []
+  f.engine.on('event', ev => { if (ev.type === 'state') phases.push(ev.data.voiceProgress?.phase) })
+  const primary = onsetUrl(id, scope)
+  await post(primary)
+  await syncRecording(post, id + '2', scope)
+  f.tail.resolve('k left\ndone stale\n')
+  const first = post(primary.replace('/onset', '/utterance'))
+  await started[0].promise
+  assert.equal(phase(), 'recording')
+  const second = post(onsetUrl(id + '2', scope).replace('/onset', '/utterance'))
+  await started[1].promise
+  assert.equal(phase(), 'recognizing')
+  pending[1].resolve('嗯嗯')
+  await second
+  assert.equal(phase(), 'recognizing')
+  assert.deepEqual(f.actions, [])
+  pending[0].resolve('嗯嗯')
+  await first
+  assert.equal((await run.promise).status, 'completed')
+  assert.ok(phases.includes('refreshing'))
+  assert.equal(phase(), undefined)
+  assert.deepEqual(f.actions.map(a => a.expectedFrameGen), [2])
+})
+
 test('cancelling an onset is fail-closed and rejects a delayed recording', options, async t => {
   const f = setup(t)
   const { post, dispose } = voiceServer(f.engine, async () => '改到右边')
