@@ -13,11 +13,12 @@ try {
     $builder = [System.Speech.Recognition.GrammarBuilder]::new()
     $builder.Culture = $zh
     $phrases = [string[]]('改到右边','改到左边','改到上边','改到下边','停止任务','停止操作','你好','嗯嗯')
+    $synthesisOnly = @('不要改到右边','改到左边吗','改到上边还是下边','改到左边不对改到右边','不要停止任务','停止操作了吗','改改到右边吗','改改到左边不对改到上边')
     $builder.Append([System.Speech.Recognition.Choices]::new($phrases))
     $asr.LoadGrammar([System.Speech.Recognition.Grammar]::new($builder))
     while ($null -ne ($line = [Console]::ReadLine())) {
         $request = ConvertFrom-Json -InputObject $line
-        if ($request.phrase -in $phrases) {
+        if ($request.phrase -in $phrases -or $request.phrase -in $synthesisOnly) {
             $stream = [IO.MemoryStream]::new()
             try {
                 $synth.SetOutputToAudioStream($stream, $format)

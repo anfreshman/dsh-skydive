@@ -459,3 +459,30 @@ node bench/voice-onset-cost.mjs
 自由听写的 8 句仍全部识别错误。v21 在误判无关后均继续按右方向键，v22 均暂停且没有按键。两句停止也只得到暂停。固定词表连续发音对照 `--candidate` 仍为 8/8。
 
 专项 170/170、隔离回归 506/506 通过。并发用例显式指定开口时间，避免依赖两次取时碰巧落在同一毫秒。
+
+## v23 离线 SenseVoice 与移动表单
+
+合并后的方向短句有时会被转写成「改改到右边。」。仅在运行中、没有审批、启动和当前配置均允许分段及快速方向、有效 v2 上传持有输入保护且带 `joined=1` 时，允许去掉开头重复的一个「改」。剩余文本仍需完整匹配方向短句。原文和修正后的文字都检查回声。中间标签、否定、问句和复合指令不能靠清洗进入快速方向。`joined` 由客户端声明，服务端不验证声学特征。纠偏只改变下一次视觉决策的提示。
+
+Windows 下用独立 Python 环境的 sherpa-onnx 2.0.4、NumPy 2.6.0，模型目录含 [SenseVoice int8 2024-07-17](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2) 的 `model.int8.onnx` 与 `tokens.txt`。自动语言、ITN、CPU 双线程，先加载再计时。可在该环境中运行以下命令，`$model` 指向解压后的目录。
+
+```powershell
+node bench/voice-offline.mjs --candidate --sensevoice $model
+node bench/voice-offline.mjs --interrupted --delayed --sensevoice $model
+node bench/voice-offline.mjs --interrupted --delayed --gap-240 --sensevoice $model
+node bench/voice-offline.mjs --interrupted --delayed --gap-240 --contrast --sensevoice $model
+node bench/checkpoint-window-handoff.mjs "--voice-sensevoice=$model"
+```
+
+Huihui 合成普通话、客户端 20 ms 分帧、进程内 HTTP，脚本模型将未命中本地路径的语音判为无关。计时从音频起点开始。停顿组在首次候选后插入全零静音，通知计划延迟 40 ms，旧回复计划在候选后 70 ms 给出。每份离线停顿报告包含同一音频的旧版、新版及新版开启分段三组。下表仅列新版开启分段。动作评分核对意图、方向提示、状态、按键、时序和画面代次。
+
+| 停顿 | 修正前方向 | 修正后方向 | 明确停止 | 无关语音误暂停 | 旧回车 | 动作符合预期 | 忽略末标点后文字正确 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 ms | 0/4 | 4/4 | 2/2 | 2/2 | 0/8 | 6/8 | 2/8 |
+| 240 ms | 1/4 | 4/4 | 2/2 | 2/2 | 0/8 | 6/8 | 3/8 |
+
+识别器输出未改变。要求原文逐字含标点且动作正确的 `passed` 两组均为 0/8。方向按键分别在 1670.6–1719.3 和 1712.4–1756.2 ms 发出。连续组动作 8/8，去末标点文字 7/8。
+
+独立反例包含否定、问句及中途改口。连续组和 240 ms 分段开启组均为 0/8 误走快速方向或停止。后者实际合并 5/8，仍有 2/8 在确认开口前漏出旧回车，分别是「改到上边还是下边」和「改到左边不对改到右边」。脚本忽略无法评价语义理解。
+
+独立无头 Chrome 在识别过程中移动两个输入框。脚本从最新 JPEG 对应的控件和纠偏提示选择目标。200 和 240 ms 各测左右、停止及否定四句。两页的焦点、内容、输入事件与操作记录均检查通过，方向 4/4 正确单次写入，耗时 1776.8–1836.9 ms。停止 2/2、否定后暂停 2/2 均无输入。专项 245/245，隔离回归 531/531。未测真人、生产 DSH 识别与决策模型、真实网络或原生桌面。

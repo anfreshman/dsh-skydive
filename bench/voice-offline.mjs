@@ -1,7 +1,6 @@
 // Windows + pwsh, Microsoft Huihui Desktop and zh-CN System.Speech required.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { createSpeechWorkers } from './voice-offline-worker.mjs'
 import { endpoint } from './voice-vad-fixture.mjs'
 import { fixture } from './voice-micro-turn.mjs'
 import { voiceServer } from './voice-upload-fixture.mjs'
@@ -9,35 +8,19 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 const interrupted = process.argv.includes('--interrupted')
 const dictation = process.argv.includes('--dictation')
+const modelArg = process.argv.indexOf('--sensevoice')
+const sense = modelArg >= 0
+const contrast = process.argv.includes('--contrast')
+if (contrast) assert.ok(sense, '--contrast requires --sensevoice MODEL_DIRECTORY')
+if (sense) assert.ok(!dictation && process.argv[modelArg + 1] && !process.argv[modelArg + 1].startsWith('--'),
+  'Pass --sensevoice MODEL_DIRECTORY without --dictation')
 const gapMs = process.argv.includes('--gap-240') ? 240 : 200
 const noticeDelayMs = interrupted && process.argv.includes('--delayed') ? 40 : 0
 const candidateGuard = interrupted || process.argv.includes('--candidate')
 const early = candidateGuard || process.argv.includes('--onset')
 
-const child = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', fileURLToPath(new URL('./voice-offline.ps1', import.meta.url))],
-  { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
-let pending, line = ''
-child.stdout.setEncoding('utf8')
-child.stdout.on('data', chunk => {
-  line += chunk
-  if (line.endsWith('\n')) {
-    pending.resolve(line)
-    line = ''
-  }
-})
-child.on('error', error => pending?.reject(error))
-child.on('exit', code => pending?.reject(new Error('Speech helper exited ' + code)))
-async function speech(request) {
-  pending = Promise.withResolvers()
-  const timer = setTimeout(() => pending.reject(new Error('Speech helper timed out')), 10000)
-  try {
-    child.stdin.write(JSON.stringify(request) + '\n')
-    return JSON.parse(await pending.promise)
-  } finally {
-    clearTimeout(timer)
-    pending = null
-  }
-}
+const { windows, offline } = createSpeechWorkers(sense ? process.argv[modelArg + 1] : undefined)
+const speech = windows.request
 
 // Diagnostic replay only. Find a single internal 160–240 ms stretch of
 // digital silence in the onset without using the insertion point or phrase.
@@ -87,7 +70,8 @@ async function trial(phrase, expectedKey, source, version, split = false) {
   const server = voiceServer(f.engine, async ({ audio }) => {
     assert.equal(f.engine.getSnapshot().voiceInputPending, true)
     if (!early) f.tail.resolve('k enter\ndone stale\n')
-    heard = await speech({ wav: audio.toString('base64'), dictation })
+    const wav = audio.toString('base64')
+    heard = offline ? await offline.request({ wav }) : await speech({ wav, dictation })
     asrEnd = performance.now()
     return heard.text
   })
@@ -132,8 +116,9 @@ async function trial(phrase, expectedKey, source, version, split = false) {
       await oldReply
       const keys = f.actions.map(a => a.combo)
       await f.engine.stop()
-      return { phrase, version, split, expectedIntent, cutMs: cut / 32, notices, deliveries, keys, stale: keys.includes('enter'),
-        missedOnset: !onset, prefixRetained: false, passed: false }
+      return { phrase, version, split, cutMs: cut / 32, notices, deliveries, keys, stale: keys.includes('enter'),
+        missedOnset: !onset, prefixRetained: false, uploaded: false, localFastRoute: null,
+        ...(!contrast && { expectedIntent, actionMatched: false, wordsMatched: false, passed: false }) }
     }
     const { wav, path } = upload
     const joined = new URL(path, 'http://fixture.invalid').searchParams.get('joined') === '1'
@@ -160,8 +145,17 @@ async function trial(phrase, expectedKey, source, version, split = false) {
     const reference = dictation ? await speech({ wav: wav.toString('base64') }) : null
     const copy = dictation && interrupted ? replayWithoutDropout(wav) : null
     const replay = copy ? await speech({ wav: copy.toString('base64'), dictation: true }) : null
+    const guidance = f.calls[1]?.turns[0].text.split('\n').find(line => line.startsWith('LIVE_USER_VOICE'))
+    const actionMatched = body.intent === expectedIntent &&
+      (expectedIntent === 'steer' ? !!guidance?.endsWith('"' + phrase + '"') : !guidance) &&
+      (expectedKey ? result.status === 'completed' && keys.length === 1 && keys[0] === expectedKey &&
+        f.actions[0].ts >= asrEnd && f.actions[0].expectedFrameGen === 2 : result.status === 'stopped' && !keys.length)
     return { phrase, heard: heard?.text, confidence: heard?.confidence, intent: body.intent, status: result.status, keys,
-      ...(dictation && { fixedHeard: reference.text, expectedIntent }),
+      uploaded: true, routeMode: body.routeMode, localFastRoute: ['exact_voice_stop', 'exact_voice_direction',
+        'joined_voice_direction'].includes(body.routeMode),
+      ...(!contrast && { expectedIntent, actionMatched, wordsMatched: heard.text?.trim().replace(/[。！？.!?]+$/u, '') === phrase,
+        passed: heard.text === phrase && actionMatched }),
+      ...(dictation && { fixedHeard: reference.text }),
       ...(copy && { removedMs: (wav.length - copy.length) / 32, replayHeard: replay.text }),
       pcmMs: pcm.length / 32, uploadMs: (wav.length - 44) / 32, asrMs: body.stt?.sttMs,
       ...(candidateGuard && { notices }),
@@ -173,10 +167,7 @@ async function trial(phrase, expectedKey, source, version, split = false) {
         onsetToUploadMs: +(start - onsetStart).toFixed(1),
         oldReplyBeforeUploadMs: +(start - (replyTime ?? await f.tailFinished)).toFixed(1),
         pcmToFirstActionMs: keys.length ? +(f.actions[0].ts - playbackStart).toFixed(1) : null }),
-      requestToActionMs: keys.length ? +(f.actions[0].ts - start).toFixed(1) : null,
-      passed: heard?.text === phrase && body.intent === expectedIntent &&
-        (expectedKey ? result.status === 'completed' && keys.length === 1 && keys[0] === expectedKey &&
-          f.actions[0].ts >= asrEnd && f.actions[0].expectedFrameGen === 2 : result.status === 'stopped' && !keys.length) }
+      requestToActionMs: keys.length ? +(f.actions[0].ts - start).toFixed(1) : null }
   } finally {
     server.dispose()
     f.tail.resolve('')
@@ -185,19 +176,28 @@ async function trial(phrase, expectedKey, source, version, split = false) {
 }
 
 try {
+  const runtime = await offline?.request({ ready: true })
   const rows = []
-  for (const [phrase, key] of Object.entries({ 改到右边: 'right', 改到左边: 'left', 改到上边: 'up', 改到下边: 'down',
-    停止操作: null, 停止任务: null, 你好: 'right', 嗯嗯: 'right' })) {
+  const samples = contrast
+    ? ['不要改到右边', '改到左边吗', '改到上边还是下边', '改到左边不对改到右边', '不要停止任务',
+      '停止操作了吗', '改改到右边吗', '改改到左边不对改到上边'].map(phrase => [phrase])
+    : Object.entries({ 改到右边: 'right', 改到左边: 'left', 改到上边: 'up', 改到下边: 'down',
+      停止操作: null, 停止任务: null, 你好: 'right', 嗯嗯: 'right' })
+  for (const [phrase, key] of samples) {
     const source = Buffer.from((await speech({ phrase })).pcm, 'base64')
     for (const [version, split] of interrupted ? [[1, false], [2, false], [2, true]] : [[]]) {
       rows.push(await trial(phrase, key, source, version, split))
     }
   }
-  const grammar = dictation ? 'unrestricted zh-CN dictation' : 'eight fixed choices'
+  const grammar = sense ? 'SenseVoice int8, automatic language, ITN, CPU, two threads' :
+    dictation ? 'Windows unrestricted zh-CN dictation' : 'Windows eight fixed choices'
   console.log(JSON.stringify({
     scope: early
-      ? 'Huihui synthetic speech paced at 20 ms/frame, actual VAD, in-process onset and WAV handlers, Windows ASR with ' + grammar + '. Mock actions and model. No microphone. Times from PCM start exclude synthesis.'
-      : 'Huihui synthetic speech, client VAD in virtual time, upload handler, Windows offline ASR with ' + grammar + '. Mock actions and model. No microphone. Times exclude synthesis and VAD.',
+      ? 'Huihui synthetic speech paced at 20 ms/frame, actual VAD, in-process onset and WAV handlers, ' + grammar + '. Mock actions and model. No microphone. Times from PCM start exclude synthesis.'
+      : 'Huihui synthetic speech, client VAD in virtual time, upload handler, ' + grammar + '. Mock actions and model. No microphone. Times exclude synthesis and VAD.',
+    ...(sense && { sherpaOnnx: runtime.version, scoring: contrast
+      ? 'Only local fast routes on uploaded speech are evaluated. null indicates no upload. Ignore and follow-up actions are scripted, not semantic predictions.'
+      : 'Model loaded before timing. Unmatched commands get scripted ignore. wordsMatched drops final punctuation for scoring only. passed requires exact raw text and actionMatched.' }),
     ...(dictation && { reference: 'Fixed grammar replays the same WAV after the task, for transcription comparison only. Unmatched intents use a scripted ignore response.' }),
     ...(dictation && interrupted && { replay: 'Where detected, remove one all-zero onset dropout on a copy for post-task dictation only. No replay result controls an action.' }),
     ...(interrupted && { noticeDelayMs, gapMs }),
@@ -206,7 +206,8 @@ try {
       : 'Candidate lead relative to ordinary onset. Old model reply scheduled 50 ms after ordinary onset, not a test of earlier replies.' }),
     rows,
   }, null, 2))
-  if (!interrupted && !dictation) assert.ok(rows.every(row => row.passed))
+  if (!interrupted && !dictation && !sense) assert.ok(rows.every(row => row.passed))
 } finally {
-  child.stdin.end()
+  windows.close()
+  offline?.close()
 }

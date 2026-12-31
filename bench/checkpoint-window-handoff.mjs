@@ -1,6 +1,7 @@
 /**
  * Two isolated Chrome tabs, real browser focus/input/JPEG, modeled OS window
  * enumeration, activation delay and screen diff, scripted model. No native input.
+ * Offline speech: node bench/checkpoint-window-handoff.mjs --voice-sensevoice=MODEL_DIRECTORY
  * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn|--voice-direction|--voice-input-hold|--voice-onset-hold|--voice-onset-window|--voice-gap-window] [chrome-or-edge-executable]
  */
 import assert from 'node:assert/strict'
@@ -24,8 +25,10 @@ const gapRace = process.argv.includes('--voice-gap-window')
 const onsetWindowRace = process.argv.includes('--voice-onset-window') || gapRace
 const onsetRace = process.argv.includes('--voice-onset-hold') || onsetWindowRace
 const voiceRace = directionRace || inputRace || onsetRace
+const sensePath = process.argv.find(arg => arg.startsWith('--voice-sensevoice='))?.split('=').slice(1).join('=')
+if (process.argv.some(arg => arg.startsWith('--voice-sensevoice'))) assert.ok(sensePath, 'Pass --voice-sensevoice=MODEL_DIRECTORY')
 assert.ok([takeover, waitTakeover, voiceMicro, directionRace, inputRace, process.argv.includes('--voice-onset-hold'),
-  process.argv.includes('--voice-onset-window'), gapRace].filter(Boolean).length <= 1, 'Choose a single experiment')
+  process.argv.includes('--voice-onset-window'), gapRace, sensePath].filter(Boolean).length <= 1, 'Choose a single experiment')
 const browser = [process.argv.slice(2).find(arg => !arg.startsWith('--')),
   join(process.env.ProgramFiles || 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
@@ -784,7 +787,11 @@ let connection
 try {
   connection = await connect()
   const rows = []
-  for (let trial = 1; trial <= 3; trial++) {
+  if (sensePath) {
+    const { speechHandoff } = await import('./voice-browser-speech.mjs')
+    rows.push(...await speechHandoff(() => new BrowserWindows(connection.request, 0), sensePath))
+  }
+  for (let trial = 1; !sensePath && trial <= 3; trial++) {
     if (gapRace) {
       for (const ms of [80, 120, 140, 160, 180, 200, 240]) {
         for (const adaptive of trial % 2 ? [false, true] : [true, false]) {
@@ -850,7 +857,9 @@ try {
     }
   }
   console.log(JSON.stringify(rows, null, 2))
-  if (!takeover && !waitTakeover && !voiceMicro && !voiceRace) {
+  if (sensePath) {
+    assert.ok(rows.every(row => row.passed), 'Inspect the failed speech handoffs above')
+  } else if (!takeover && !waitTakeover && !voiceMicro && !voiceRace) {
     assert.ok(rows.every(row => row.status === 'completed' && row.independentSuccess && row.switches === 1))
     assert.ok(rows.every(row => !row.focus.source && row.focus.destination && row.focus.destinationControl === 'code'))
     assert.ok(rows.every(row => row.wrongWrites === (row.mode === 'fixed8' ? 1 : 0)))

@@ -482,6 +482,98 @@ for (const scenario of ['empty', 'ignored', 'missing notification', 'ordinary on
   })
 }
 
+async function repeatTask(t, texts, config = {}) {
+  const f = setup(t)
+  f.engine.updateConfig({ voiceOnsetHold: true, voiceEarlyGuard: true, voiceSplitOnset: true, ...config })
+  const interpreted = []
+  f.engine.voiceInterpretImpl = ({ prompt }) => {
+    interpreted.push(prompt)
+    return JSON.stringify({ intent: 'ignore' })
+  }
+  const { post, dispose } = voiceServer(f.engine, async () => texts.shift())
+  t.after(dispose)
+  const run = await f.engine.start('选择右边')
+  await f.ready
+  const path = onsetUrl('v2_' + (Date.now() - 100) + '_repeat', f.engine.voiceOnsetScope())
+  return { ...f, path, interpreted, post, done: run.promise }
+}
+
+for (const [text, key] of [['改改到右边。', 'right'], ['改改到上边！', 'up'], ['改改到左边', 'left'], ['改改到下边.', 'down']]) {
+  test('only a joined upload can repair ' + text, options, async t => {
+    const f = await repeatTask(t, [text])
+    const url = f.path + '&joined=1'
+    // Left also exercises an upload arriving without its onset notification.
+    if (key !== 'left') assert.equal((await f.post(url)).body.held, true)
+    const { body } = await f.post(url.replace('/onset', '/utterance'))
+    f.tail.resolve('k enter\ndone obsolete\n')
+    assert.equal(body.routeMode, 'joined_voice_direction')
+    assert.equal(body.stt.text, text)
+    assert.equal(body.text, text.slice(1, 5))
+    assert.deepEqual(f.interpreted, [])
+    assert.equal((await f.done).status, 'completed')
+    assert.match(f.calls[1].turns[0].text, new RegExp('LIVE_USER_VOICE.*"' + body.text + '"'))
+    assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [[key, 2]])
+  })
+}
+
+for (const text of ['不要改改到右边', '改改到左边吗', '改改到上边？', '改改到左边不对改到右边',
+  '改改到下边还是上边', '“改改到上边”', '改改改到上边', '改改到上边！！', '改改<|zh|>到右边',
+  '改到<|zh|>右边', '<|Noise|>改改到右边', '停停止任务']) {
+  test('joined upload keeps ambiguous transcript on semantic route: ' + text, options, async t => {
+    const f = await repeatTask(t, [text])
+    const { body } = await f.post(f.path.replace('/onset', '/utterance') + '&joined=1')
+    f.tail.resolve('k enter\ndone obsolete\n')
+    assert.equal(body.intent, 'soft_ignored')
+    assert.equal(f.interpreted.length, 1)
+    assert.equal((await f.done).status, 'paused_takeover')
+    assert.deepEqual(f.actions, [])
+  })
+}
+
+for (const mode of ['ordinary', 'legacy', 'voiceFastDirection', 'voiceSplitOnset', 'voiceEarlyGuard', 'disabled mid-task']) {
+  test('repeated prefix stays on semantic route: ' + mode, options, async t => {
+    const flag = mode.startsWith('voice') ? mode : ''
+    const f = await repeatTask(t, ['改改到上边'], flag ? { [flag]: false } : {})
+    if (flag) f.engine.updateConfig({ [flag]: true })
+    if (mode === 'disabled mid-task') f.engine.updateConfig({ voiceFastDirection: false })
+    const path = onsetUrl('v2_' + Date.now() + '_current', f.engine.voiceOnsetScope())
+    const url = mode === 'legacy' ? '/skydive/voice/utterance?joined=1' :
+      path.replace('/onset', '/utterance') + (mode === 'ordinary' ? '' : '&joined=1')
+    const { body } = await f.post(url)
+    f.tail.resolve('done obsolete\n')
+    assert.equal(body.intent, 'soft_ignored')
+    assert.equal(f.interpreted.length, 1)
+    await f.done
+    assert.ok(!f.actions.some(a => a.combo === 'up'))
+  })
+}
+
+for (const echo of ['改改到右边', '改到右前方']) {
+  test('joined direction checks raw and repaired text for echo: ' + echo, options, async t => {
+    const f = await repeatTask(t, ['改改到右边。'])
+    f.engine.recordSpokenReply(echo)
+    const { body } = await f.post(f.path.replace('/onset', '/utterance') + '&joined=1')
+    f.tail.resolve('done obsolete\n')
+    assert.equal(body.intent, 'self_echo')
+    assert.deepEqual(f.interpreted, [])
+    await f.done
+    assert.doesNotMatch(f.calls[1].turns[0].text, /LIVE_USER_VOICE/)
+  })
+}
+
+test('a pending stop beats a repaired joined direction', options, async t => {
+  const f = await repeatTask(t, ['改改到上边。', '停止任务'])
+  const joined = f.path + '&joined=1'
+  const stop = onsetUrl('v2_' + Date.now() + '_stop', f.engine.voiceOnsetScope())
+  for (const url of [joined, stop]) assert.equal((await f.post(url)).body.held, true)
+  f.tail.resolve('k enter\ndone obsolete\n')
+  assert.equal((await f.post(joined.replace('/onset', '/utterance'))).body.routeMode, 'joined_voice_direction')
+  assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+  assert.equal((await f.post(stop.replace('/onset', '/utterance'))).body.intent, 'stop')
+  assert.equal((await f.done).status, 'stopped')
+  assert.deepEqual(f.actions, [])
+})
+
 for (const scenario of ['pending stop', 'newer steer', 'older steer', 'older retarget', 'late unclear upload', 'queued old steer']) {
   test('unclear joined recording preserves concurrent voice ordering: ' + scenario, options, async t => {
     const f = setup(t)
