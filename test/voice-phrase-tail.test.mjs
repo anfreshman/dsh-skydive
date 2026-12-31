@@ -668,7 +668,7 @@ for (const mode of ['fifth frame', 'sixth frame', 'one ms edge', 'no edge', 'dea
   })
 }
 
-for (const mode of ['200 ms', '240 ms', 'no pitch', 'slow fade', 'loud tail', 'expired']) {
+for (const mode of ['200 ms', '240 ms', 'no pitch', 'slow fade', 'loud tail', 'expired', 'late dual tone', 'noisy late dual tone']) {
   test('late pitch across an 11 ms frame boundary: ' + mode, async () => {
     const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
     f.speak(3)
@@ -680,7 +680,17 @@ for (const mode of ['200 ms', '240 ms', 'no pitch', 'slow fade', 'loud tail', 'e
     for (const [i, gain] of [2, 1.5, 1].entries()) {
       pcm.set(noiseFrame().map(x => x * gain), 176 + i * 320)
     }
-    if (mode !== 'no pitch') {
+    if (mode.endsWith('dual tone')) {
+      // Keep the same RMS envelope as the eight-harmonic vowel. Only
+      // the final two capture frames contain the 500 + 1300 Hz alert.
+      for (let i = 3 * 320; i < 5 * 320; i++) {
+        const j = i - 3 * 320 - 176
+        const angle = 2 * Math.PI * j / 160
+        const gain = j < 0 ? 2300 : j < 320 ? 1050 : 410
+        pcm[i] = gain * Math.sqrt(8 / 1.36) * (Math.sin(5 * angle) + 0.6 * Math.sin(13 * angle))
+      }
+      if (mode.startsWith('noisy')) mixBackground(Buffer.from(pcm.buffer))
+    } else if (mode !== 'no pitch') {
       const vowel = offsetBurst([mode === 'slow fade' ? 1880 : 2300], 0)
       pcm.set(vowel.subarray(144, 320), 3 * 320)
     }
