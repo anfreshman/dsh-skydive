@@ -206,6 +206,7 @@ namespace SkydiveNative
         private static bool _hasLastFgWinRect = false;
         private static volatile bool _lastCaptureFocusIsPassword = false;
         private static IntPtr _lastCaptureFocusHwnd = IntPtr.Zero;
+        private static volatile bool _uiaWarmedUp = false;
 
         private static bool IsMainWindowChromeControl(System.Windows.Rect rect, string name, bool isOwnedPopup)
         {
@@ -480,6 +481,17 @@ namespace SkydiveNative
                         { "height", GetSystemMetrics(SM_CYVIRTUALSCREEN) }
                     }
                 }
+            });
+
+            // Background JIT warm-up for UIAutomationClient so the very first capture() never drops to UIA(0)
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var r = AutomationElement.RootElement;
+                    if (r != null) { var _w = TreeWalker.ControlViewWalker; }
+                }
+                catch { }
             });
 
             string line;
@@ -1037,6 +1049,36 @@ namespace SkydiveNative
             return screen;
         }
 
+        private static Bitmap CaptureZoomPatchGdi(Rectangle bounds, int zoomNormX, int zoomNormY)
+        {
+            const int patchW = 360;
+            const int patchH = 110;
+            int capW = Math.Min(patchW, bounds.Width);
+            int capH = Math.Min(patchH, bounds.Height);
+            if (capW <= 0 || capH <= 0) return null;
+            int physX = bounds.Left + (int)Math.Round((ClampNorm(zoomNormX) / 1000.0) * Math.Max(1, bounds.Width - 1));
+            int physY = bounds.Top + (int)Math.Round((ClampNorm(zoomNormY) / 1000.0) * Math.Max(1, bounds.Height - 1));
+            int srcX = Math.Max(bounds.Left, Math.Min(bounds.Right - capW, physX - capW / 2));
+            int srcY = Math.Max(bounds.Top, Math.Min(bounds.Bottom - capH, physY - capH / 2));
+
+            IntPtr desktopDc = GetDC(IntPtr.Zero);
+            IntPtr memDc = CreateCompatibleDC(desktopDc);
+            IntPtr zBmp = CreateCompatibleBitmap(desktopDc, capW, capH);
+            IntPtr prev = SelectObject(memDc, zBmp);
+            try
+            {
+                BitBlt(memDc, 0, 0, capW, capH, desktopDc, srcX, srcY, SRCCOPY);
+                return Image.FromHbitmap(zBmp);
+            }
+            finally
+            {
+                SelectObject(memDc, prev);
+                DeleteObject(zBmp);
+                DeleteDC(memDc);
+                ReleaseDC(IntPtr.Zero, desktopDc);
+            }
+        }
+
         private static void CaptureFrameAndOptionalZoom(
             Rectangle bounds,
             int maxWidth,
@@ -1364,7 +1406,14 @@ namespace SkydiveNative
             }
         }
 
-        private static void ComputePixelDiff(Bitmap bmp, out int changedPixels, out int[] diffBox)
+        private static void ComputePixelDiff(
+            Bitmap bmp,
+            Rectangle monitorBounds,
+            int cursorNormX,
+            int cursorNormY,
+            out int changedPixels,
+            out int[] diffBox,
+            out int[] focusDiffBox)
         {
             int w = bmp.Width;
             int h = bmp.Height;
@@ -1402,16 +1451,27 @@ namespace SkydiveNative
 
             changedPixels = 0;
             diffBox = null;
+            focusDiffBox = null;
             if (_lastGray != null && _lastGrayW == gw && _lastGrayH == gh)
             {
+                const int tilesX = 16;
+                const int tilesY = 10;
+                int[] tileCounts = new int[tilesX * tilesY];
                 int minX = gw, minY = gh, maxX = -1, maxY = -1;
                 for (int gy = 0; gy < gh; gy++)
                 {
                     int row = gy * gw;
+                    int ty = Math.Min(tilesY - 1, (gy * tilesY) / gh);
+                    int tileRow = ty * tilesX;
                     for (int gx = 0; gx < gw; gx++)
                     {
                         int d = gray[row + gx] - _lastGray[row + gx];
                         if (d < 0) d = -d;
+                        if (d >= 16)
+                        {
+                            int tx = Math.Min(tilesX - 1, (gx * tilesX) / gw);
+                            tileCounts[tileRow + tx]++;
+                        }
                         if (d >= 22)
                         {
                             changedPixels++;
@@ -1431,6 +1491,83 @@ namespace SkydiveNative
                         ClampNorm(maxX * 1000.0 / Math.Max(1, gw - 1)),
                         ClampNorm(maxY * 1000.0 / Math.Max(1, gh - 1))
                     };
+                    int bw = diffBox[2] - diffBox[0];
+                    int bh = diffBox[3] - diffBox[1];
+                    if (bw <= 500 && bh <= 500)
+                    {
+                        focusDiffBox = diffBox;
+                    }
+                    else if (changedPixels >= 8 && changedPixels < (gw * gh) / 3)
+                    {
+                        // Peak-density localized tile cluster: isolates corner toasts / popups even if a button
+                        // hover ring near cursor or top window-chrome churn stretches the global bounding box.
+                        int clientTopNorm = 0;
+                        if (_hasLastFgWinRect && !monitorBounds.IsEmpty && monitorBounds.Height > 0)
+                        {
+                            // Standard window titlebar + toolbar chrome band (~105px below window top)
+                            int chromeBottomPx = _lastFgWinRect.top + 105;
+                            clientTopNorm = ClampNorm((chromeBottomPx - monitorBounds.Top) * 1000.0 / Math.Max(1, monitorBounds.Height));
+                        }
+
+                        int bestClientRemoteTx = -1, bestClientRemoteTy = -1, bestClientRemoteCnt = 0;
+                        int bestRemoteTx = -1, bestRemoteTy = -1, bestRemoteCnt = 0;
+                        int bestAnyTx = -1, bestAnyTy = -1, bestAnyCnt = 0;
+                        for (int ty = 0; ty < tilesY; ty++)
+                        {
+                            int cyNorm = (int)Math.Round(((ty + 0.5) / tilesY) * 1000.0);
+                            bool inClientArea = cyNorm >= clientTopNorm;
+                            for (int tx = 0; tx < tilesX; tx++)
+                            {
+                                int cnt = tileCounts[ty * tilesX + tx];
+                                if (cnt < 6) continue;
+                                if (cnt > bestAnyCnt) { bestAnyCnt = cnt; bestAnyTx = tx; bestAnyTy = ty; }
+                                int cxNorm = (int)Math.Round(((tx + 0.5) / tilesX) * 1000.0);
+                                int dx = cxNorm - cursorNormX;
+                                int dy = cyNorm - cursorNormY;
+                                if (dx * dx + dy * dy >= 180 * 180)
+                                {
+                                    if (cnt > bestRemoteCnt)
+                                    {
+                                        bestRemoteCnt = cnt;
+                                        bestRemoteTx = tx;
+                                        bestRemoteTy = ty;
+                                    }
+                                    if (inClientArea && cnt >= 10 && cnt > bestClientRemoteCnt)
+                                    {
+                                        bestClientRemoteCnt = cnt;
+                                        bestClientRemoteTx = tx;
+                                        bestClientRemoteTy = ty;
+                                    }
+                                }
+                            }
+                        }
+                        int pickTx = bestClientRemoteCnt >= 10 ? bestClientRemoteTx : (bestRemoteCnt >= 6 ? bestRemoteTx : bestAnyTx);
+                        int pickTy = bestClientRemoteCnt >= 10 ? bestClientRemoteTy : (bestRemoteCnt >= 6 ? bestRemoteTy : bestAnyTy);
+                        if (pickTx >= 0 && pickTy >= 0)
+                        {
+                            int cMinX = pickTx, cMaxX = pickTx, cMinY = pickTy, cMaxY = pickTy;
+                            for (int ny = Math.Max(0, pickTy - 1); ny <= Math.Min(tilesY - 1, pickTy + 1); ny++)
+                            {
+                                for (int nx = Math.Max(0, pickTx - 1); nx <= Math.Min(tilesX - 1, pickTx + 1); nx++)
+                                {
+                                    if (tileCounts[ny * tilesX + nx] >= 4)
+                                    {
+                                        if (nx < cMinX) cMinX = nx;
+                                        if (nx > cMaxX) cMaxX = nx;
+                                        if (ny < cMinY) cMinY = ny;
+                                        if (ny > cMaxY) cMaxY = ny;
+                                    }
+                                }
+                            }
+                            focusDiffBox = new int[]
+                            {
+                                ClampNorm((cMinX / (double)tilesX) * 1000.0),
+                                ClampNorm((cMinY / (double)tilesY) * 1000.0),
+                                ClampNorm(((cMaxX + 1) / (double)tilesX) * 1000.0),
+                                ClampNorm(((cMaxY + 1) / (double)tilesY) * 1000.0)
+                            };
+                        }
+                    }
                 }
             }
             else
@@ -1715,10 +1852,14 @@ namespace SkydiveNative
             long quality = Math.Max(30, Math.Min(95, GetInt(req, "quality", 68)));
             bool includeUia = GetBool(req, "includeUia", true);
             bool includeZoom = GetBool(req, "includeZoom", false);
+            string zoomCenterReq = GetString(req, "zoomCenter", "cursor").Trim().ToLowerInvariant();
+            int explicitZoomX = GetInt(req, "zoomX", -1);
+            int explicitZoomY = GetInt(req, "zoomY", -1);
             bool includeGrid = GetBool(req, "includeGrid", false);
             bool includeSom = GetBool(req, "includeSom", true);
             int uiaMaxNodes = Math.Max(5, Math.Min(80, GetInt(req, "uiaMaxNodes", 48)));
-            int uiaBudgetMs = Math.Max(15, Math.Min(250, GetInt(req, "uiaBudgetMs", 55)));
+            int rawUiaBudgetMs = Math.Max(15, Math.Min(250, GetInt(req, "uiaBudgetMs", 55)));
+            int uiaBudgetMs = _uiaWarmedUp ? rawUiaBudgetMs : Math.Max(rawUiaBudgetMs, 220);
 
             IntPtr fgHwnd;
             string fgTitle, fgProc;
@@ -1891,6 +2032,7 @@ namespace SkydiveNative
 
                         publishUiaSnapshot();
                     }
+                    _uiaWarmedUp = true;
                     swUia.Stop();
                     uiaMs = Math.Round(swUia.Elapsed.TotalMilliseconds, 1);
                 });
@@ -1910,42 +2052,75 @@ namespace SkydiveNative
             ulong dhash;
             int changedPixels = 0;
             int[] diffBox = null;
+            int[] focusDiffBox = null;
             List<Dictionary<string, object>> elementsSnap;
             List<string> dialogSnap;
             Bitmap resized;
-            Bitmap zoomPatch;
-            CaptureFrameAndOptionalZoom(bounds, maxWidth, includeZoom, cursorNormX, cursorNormY, out resized, out zoomPatch);
+            Bitmap unusedZoom;
+            CaptureFrameAndOptionalZoom(bounds, maxWidth, false, cursorNormX, cursorNormY, out resized, out unusedZoom);
+            bool didZoom = false;
+            int zoomTargetX = cursorNormX;
+            int zoomTargetY = cursorNormY;
+            string zoomTargetSource = "cursor";
             using (resized)
-            using (zoomPatch)
             {
                 outW = resized.Width;
                 outH = resized.Height;
                 dhash = ComputeDHash(resized);
-                ComputePixelDiff(resized, out changedPixels, out diffBox);
+                _hasLastFgWinRect = (fgHwnd != IntPtr.Zero && GetWindowRect(fgHwnd, out _lastFgWinRect));
+                ComputePixelDiff(resized, bounds, cursorNormX, cursorNormY, out changedPixels, out diffBox, out focusDiffBox);
                 RememberCaptureForegroundSignature(bounds, resized, fgHwnd, maxWidth);
 
-                // 等待并行 UIA 线程就绪（硬上限 uiaBudgetMs + 20ms，绝不卡死），随后在截屏上绘制标尺网格 + SoM 编号
-                if (uiaThread != null) uiaThread.Join(Math.Max(25, uiaBudgetMs + 20));
-                lock (uiaLock)
+                Bitmap zoomPatch = null;
+                if (includeZoom && outW >= 400 && outH >= 150)
                 {
-                    elementsSnap = new List<Dictionary<string, object>>(elements);
-                    dialogSnap = new List<string>(dialogTexts);
+                    if (explicitZoomX >= 0 && explicitZoomY >= 0)
+                    {
+                        zoomTargetX = ClampNorm(explicitZoomX);
+                        zoomTargetY = ClampNorm(explicitZoomY);
+                        zoomTargetSource = "explicit";
+                    }
+                    else if (zoomCenterReq == "diff" && focusDiffBox != null)
+                    {
+                        zoomTargetX = ClampNorm((focusDiffBox[0] + focusDiffBox[2]) / 2.0);
+                        zoomTargetY = ClampNorm((focusDiffBox[1] + focusDiffBox[3]) / 2.0);
+                        zoomTargetSource = "diff";
+                    }
+                    else
+                    {
+                        zoomTargetX = cursorNormX;
+                        zoomTargetY = cursorNormY;
+                        zoomTargetSource = "cursor";
+                    }
+                    zoomPatch = CaptureZoomPatchGdi(bounds, zoomTargetX, zoomTargetY);
+                    didZoom = zoomPatch != null;
                 }
 
-                if (includeGrid)
+                using (zoomPatch)
                 {
-                    DrawCoordinateGrid(resized);
+                    // 等待并行 UIA 线程就绪（硬上限 uiaBudgetMs + 20ms，绝不卡死），随后在截屏上绘制标尺网格 + SoM 编号
+                    if (uiaThread != null) uiaThread.Join(Math.Max(25, uiaBudgetMs + 20));
+                    lock (uiaLock)
+                    {
+                        elementsSnap = new List<Dictionary<string, object>>(elements);
+                        dialogSnap = new List<string>(dialogTexts);
+                    }
+
+                    if (includeGrid)
+                    {
+                        DrawCoordinateGrid(resized);
+                    }
+                    if (includeSom && elementsSnap.Count > 0)
+                    {
+                        DrawSomBadges(resized, elementsSnap);
+                    }
+                    DrawCursorCrosshair(resized, cursorNormX, cursorNormY);
+                    if (didZoom && zoomPatch != null)
+                    {
+                        StampZoomLoupe(resized, zoomPatch, zoomTargetX, zoomTargetY);
+                    }
+                    jpegBytes = EncodeJpeg(resized, quality);
                 }
-                if (includeSom && elementsSnap.Count > 0)
-                {
-                    DrawSomBadges(resized, elementsSnap);
-                }
-                DrawCursorCrosshair(resized, cursorNormX, cursorNormY);
-                if (includeZoom && zoomPatch != null)
-                {
-                    StampZoomLoupe(resized, zoomPatch, cursorNormX, cursorNormY);
-                }
-                jpegBytes = EncodeJpeg(resized, quality);
             }
             swCap.Stop();
 
@@ -1977,7 +2152,8 @@ namespace SkydiveNative
                 { "hammingDiff", hamming },
                 { "changedPixels", changedPixels },
                 { "diffBox", diffBox },
-                { "hasZoom", includeZoom },
+                { "hasZoom", didZoom },
+                { "zoomCenter", didZoom ? new Dictionary<string, object> { { "x", zoomTargetX }, { "y", zoomTargetY }, { "source", zoomTargetSource } } : null },
                 { "hasGrid", includeGrid },
                 { "hasSom", includeSom && elementsSnap.Count > 0 },
                 { "width", outW },
@@ -2538,6 +2714,104 @@ namespace SkydiveNative
             return true;
         }
 
+        private static string NormalizeControlLabel(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (!prevSpace && sb.Length > 0) { sb.Append(' '); prevSpace = true; }
+                }
+                else
+                {
+                    sb.Append(char.ToLowerInvariant(ch));
+                    prevSpace = false;
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static bool VerifyExpectedPointTarget(int normX, int normY, string expectedName, out string actualName)
+        {
+            actualName = "";
+            string normExp = NormalizeControlLabel(expectedName);
+            if (string.IsNullOrEmpty(normExp) || _lastMonitorBounds.IsEmpty) return true;
+
+            int px = _lastMonitorBounds.Left + (int)Math.Round((ClampNorm(normX) / 1000.0) * Math.Max(1, _lastMonitorBounds.Width - 1));
+            int py = _lastMonitorBounds.Top + (int)Math.Round((ClampNorm(normY) / 1000.0) * Math.Max(1, _lastMonitorBounds.Height - 1));
+
+            try
+            {
+                var hit = AutomationElement.FromPoint(new System.Windows.Point(px, py));
+                if (hit == null) return true; // fail-open when UIA has no element (canvas/games)
+
+                var walker = TreeWalker.ControlViewWalker;
+                AutomationElement cur = hit;
+                bool sawAnyName = false;
+                for (int hop = 0; hop < 3 && cur != null; hop++)
+                {
+                    var ct = cur.Current.ControlType;
+                    if (hop > 0 && (ct == ControlType.Window || ct == ControlType.Pane || ct == ControlType.Document)) break;
+                    string rawName = "";
+                    try { rawName = cur.Current.Name ?? ""; } catch { }
+                    string normAct = NormalizeControlLabel(rawName);
+                    if (!string.IsNullOrEmpty(normAct))
+                    {
+                        sawAnyName = true;
+                        if (string.IsNullOrEmpty(actualName)) actualName = Truncate(rawName, 60);
+                        if (normAct.Equals(normExp, StringComparison.Ordinal) ||
+                            normAct.Contains(normExp) ||
+                            normExp.Contains(normAct))
+                        {
+                            return true;
+                        }
+                    }
+                    try { cur = walker.GetParent(cur); } catch { cur = null; }
+                }
+                return !sawAnyName; // fail-open if no named control exists at point
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool CheckExpectedForeground(Dictionary<string, object> req, out Dictionary<string, object> mismatchResp)
+        {
+            mismatchResp = null;
+            string expectedFgHandle = GetString(req, "expectedFgHandle", "");
+            int expectedFgPid = GetInt(req, "expectedFgPid", 0);
+            if (string.IsNullOrEmpty(expectedFgHandle) && expectedFgPid <= 0) return true;
+
+            IntPtr curFg = GetForegroundWindow();
+            string curHandle = curFg.ToInt64().ToString();
+            uint curPid = 0;
+            if (curFg != IntPtr.Zero)
+            {
+                try { GetWindowThreadProcessId(curFg, out curPid); } catch { }
+            }
+            bool handleMismatch = !string.IsNullOrEmpty(expectedFgHandle) && expectedFgHandle != "0" && !string.Equals(curHandle, expectedFgHandle, StringComparison.Ordinal);
+            bool pidMismatch = expectedFgPid > 0 && (int)curPid != expectedFgPid;
+            if (handleMismatch || pidMismatch)
+            {
+                mismatchResp = new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "fg_window_changed" },
+                    { "expectedFgHandle", expectedFgHandle },
+                    { "actualFgHandle", curHandle },
+                    { "expectedFgPid", expectedFgPid },
+                    { "actualFgPid", (int)curPid }
+                };
+                return false;
+            }
+            return true;
+        }
+
         private static Dictionary<string, object> HandleAction(Dictionary<string, object> req)
         {
             var sw = Stopwatch.StartNew();
@@ -2559,6 +2833,41 @@ namespace SkydiveNative
             }
 
             string action = GetString(req, "action", "");
+            if (action == "click" || action == "double_click" || action == "right_click" || action == "middle_click" ||
+                action == "type" || action == "key" || action == "key_hold" || action == "drag" || action == "scroll" || action == "select_option")
+            {
+                Dictionary<string, object> fgMismatch;
+                if (!CheckExpectedForeground(req, out fgMismatch))
+                {
+                    sw.Stop();
+                    fgMismatch["ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 1);
+                    return fgMismatch;
+                }
+            }
+
+            if (action == "click" || action == "double_click" || action == "right_click" || action == "middle_click")
+            {
+                string expectedName = GetString(req, "expectedName", "");
+                int checkX = GetInt(req, "x", -1);
+                int checkY = GetInt(req, "y", -1);
+                if (!string.IsNullOrWhiteSpace(expectedName) && checkX >= 0 && checkY >= 0)
+                {
+                    string actualName;
+                    if (!VerifyExpectedPointTarget(checkX, checkY, expectedName, out actualName))
+                    {
+                        sw.Stop();
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", "target_mismatch" },
+                            { "expectedName", expectedName },
+                            { "actualName", actualName },
+                            { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
+                        };
+                    }
+                }
+            }
+
             long captureTs = GetLong(req, "captureTs", 0);
             int maxStaleMs = GetInt(req, "maxStaleMs", 0);
             if (captureTs > 0 && maxStaleMs > 0 &&
@@ -2828,33 +3137,15 @@ namespace SkydiveNative
                     case "key":
                     {
                         string combo = GetString(req, "combo", "");
-                        string expectedFgHandle = GetString(req, "expectedFgHandle", "");
-                        int expectedFgPid = GetInt(req, "expectedFgPid", 0);
-                        if (!string.IsNullOrEmpty(expectedFgHandle) || expectedFgPid > 0)
-                        {
-                            IntPtr curFg = GetForegroundWindow();
-                            string curHandle = curFg.ToInt64().ToString();
-                            uint curPid = 0;
-                            if (curFg != IntPtr.Zero)
-                            {
-                                try { GetWindowThreadProcessId(curFg, out curPid); } catch { }
-                            }
-                            bool handleMismatch = !string.IsNullOrEmpty(expectedFgHandle) && expectedFgHandle != "0" && !string.Equals(curHandle, expectedFgHandle, StringComparison.Ordinal);
-                            bool pidMismatch = expectedFgPid > 0 && (int)curPid != expectedFgPid;
-                            if (pidMismatch || (expectedFgPid <= 0 && handleMismatch))
-                            {
-                                return new Dictionary<string, object>
-                                {
-                                    { "ok", false },
-                                    { "error", "fg_window_changed" },
-                                    { "expectedFgHandle", expectedFgHandle },
-                                    { "actualFgHandle", curHandle },
-                                    { "expectedFgPid", expectedFgPid },
-                                    { "actualFgPid", (int)curPid }
-                                };
-                            }
-                        }
                         if (!string.IsNullOrEmpty(combo)) SendKeyCombo(combo);
+                        break;
+                    }
+
+                    case "key_hold":
+                    {
+                        string combo = GetString(req, "combo", "");
+                        int holdMs = Math.Max(50, Math.Min(3000, GetInt(req, "ms", 400)));
+                        if (!string.IsNullOrEmpty(combo)) SendKeyHold(combo, holdMs);
                         break;
                     }
 
@@ -3553,6 +3844,63 @@ namespace SkydiveNative
                 modsUp[i] = MakeKeyInput(vks[vks.Count - 2 - i], true);
             }
             SendInput((uint)modsUp.Length, modsUp, cbSize);
+        }
+
+        private static void SendKeyHold(string combo, int holdMs)
+        {
+            string normalizedCombo = (combo ?? "").Trim();
+            if (normalizedCombo.EndsWith("++", StringComparison.Ordinal))
+            {
+                normalizedCombo = normalizedCombo.Substring(0, normalizedCombo.Length - 1) + "plus";
+            }
+            string[] parts = normalizedCombo.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+            var vks = new List<ushort>();
+            foreach (var raw in parts)
+            {
+                string tok = raw.Trim();
+                ushort vk;
+                if (KeyMap.TryGetValue(tok, out vk))
+                {
+                    vks.Add(vk);
+                }
+                else if (tok.Length == 1)
+                {
+                    char c = char.ToUpperInvariant(tok[0]);
+                    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                    {
+                        vks.Add((ushort)c);
+                    }
+                }
+            }
+            if (vks.Count == 0) return;
+
+            int cbSize = Marshal.SizeOf(typeof(INPUT));
+            bool wasArmed = (_armed == 1);
+            int clampedMs = Math.Max(50, Math.Min(3000, holdMs));
+            try
+            {
+                for (int i = 0; i < vks.Count; i++)
+                {
+                    SendInput(1, new[] { MakeKeyInput(vks[i], false) }, cbSize);
+                    if (i + 1 < vks.Count) Thread.Sleep(8);
+                }
+                var holdSw = Stopwatch.StartNew();
+                while (holdSw.ElapsedMilliseconds < clampedMs)
+                {
+                    if (wasArmed && _armed == 0) break;
+                    long rem = clampedMs - holdSw.ElapsedMilliseconds;
+                    if (rem <= 0) break;
+                    Thread.Sleep((int)Math.Min(40, rem));
+                }
+            }
+            finally
+            {
+                for (int i = vks.Count - 1; i >= 0; i--)
+                {
+                    SendInput(1, new[] { MakeKeyInput(vks[i], true) }, cbSize);
+                    if (i > 0) Thread.Sleep(6);
+                }
+            }
         }
 
         private static ImageCodecInfo FindJpegCodec()
