@@ -146,6 +146,18 @@ for (const end of ['ack', 'stop', 'upload', 'scope change']) {
   })
 }
 
+test('stale status cannot cancel an onset retry or move the current scope backwards', async () => {
+  const { calls, voice, expire, pause } = await fixture(false, 'active', () => new Promise(() => {}))
+  const current = { snapshotSeq: 1001, voiceOnsetScope: 'active' }
+  voice.setVoiceSnapshot(current)
+  assert.equal(voice.setVoiceSnapshot({ snapshotSeq: 1000, voiceOnsetScope: '' }), current)
+  expire()
+  assert.deepEqual(calls[1], calls[0])
+  pause(24)
+  assert.equal(calls.length, 3)
+  utterance(calls[2], calls[0].turn, phraseFrames + 24)
+})
+
 test('stopping during speech cancels only the current recording', async () => {
   const { calls, voice } = await fixture(false, 'active')
   voice.stop()

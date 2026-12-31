@@ -425,6 +425,11 @@ const tone = Buffer.from(Int16Array.from({ length: 25 * 320 },
 // abandon that reply and capture a fresh frame. The browser itself is real,
 // while voice recognition and model output remain scripted.
 async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false, fault = '') {
+  // Losing both notifications leaves only the WAV upload as a barrier.
+  // Check the actual timing below before attributing a write to either phase.
+  const holdBeforeUpload = enabled && fault !== 'both-lost'
+  const duringAsr = onsetRace && modelTailDelayMs > 1000
+  const expectStaleWrite = !holdBeforeUpload && !duringAsr
   // In the direction race both arms use micro-turns. Only the local
   // interpretation of a finalized direction differs between them.
   let semanticCalls = 0
@@ -530,6 +535,7 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     if (voiceRace) tailTimer = setTimeout(() => oldTail.resolve(), modelTailDelayMs)
     const transcribe = async () => {
       marks.asrStart = performance.now()
+      if (onsetRace) assert.equal(engine.getSnapshot().voiceInputPending, true)
       finishStream.resolve()
       await sleep(220)
       marks.asrEnd = performance.now()
@@ -543,28 +549,30 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       const { path, wav } = await endpoint(tone, engine.getSnapshot(), url => {
         attempts.push(url)
         marks.onset ??= performance.now()
+        if (fault === 'both-lost') throw new Error('Notification lost')
         if (attempts.length === 1 && fault === 'lost') throw new Error('First notification lost')
         if (attempts.length === 1 && fault === 'stalled') return new Promise(() => {})
         marks.delivered = performance.now()
         onset = server.post(url)
         return onset
       }, true)
-      assert.equal(Boolean(onset), enabled)
-      if (enabled) assert.equal((await onset).body.held, true)
+      assert.equal(Boolean(onset), holdBeforeUpload)
+      if (holdBeforeUpload) assert.equal((await onset).body.held, true)
       marks.attempts = attempts.length
       assert.equal(marks.attempts, fault ? 2 : Number(enabled))
       for (const url of attempts) assert.equal(url.replace('/onset', '/utterance'), path)
-      assert.equal(engine.getSnapshot().voiceInputPending, enabled)
+      assert.equal(engine.getSnapshot().voiceInputPending, holdBeforeUpload)
       assert.equal(engine.getSnapshot().runId, started.runId)
       assert.equal(engine.getSnapshot().status, 'running')
       marks.upload = performance.now()
       voice = (await server.post(path, wav)).body
       assert.equal(voice.intent, 'steer')
       assert.equal(voice.snapshot.runId, started.runId)
-      assert.ok(marks.oldReply < marks.upload)
+      if (duringAsr) assert.ok(marks.asrStart <= marks.oldReply && marks.oldReply < marks.asrEnd)
+      else assert.ok(marks.oldReply < marks.upload)
       assert.ok((marks.oldReply - marks.start < 500) === (modelTailDelayMs < 500))
-      if (enabled) assert.ok(marks.delivered < marks.oldReply)
-      else assert.ok(marks.staleWrite < marks.upload)
+      if (holdBeforeUpload) assert.ok(marks.delivered < marks.oldReply)
+      if (expectStaleWrite) assert.ok(marks.staleWrite < marks.upload)
     } else voice = inputRace ? (await postVoice(engine, transcribe)).body : await engine.handleVoiceText('改到右边')
     if (voiceRace) {
       assert.equal(semanticCalls, directionRace && !enabled ? 1 : 0)
@@ -636,26 +644,26 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
           : 'headless Chrome real JPEG/focus/input, scripted transcript, semantic delay and model',
       }
     }
-    const expected = enabled ? [] : [{ id: 'note', value: 'cedar' }]
+    const expected = expectStaleWrite ? [{ id: 'note', value: 'cedar' }] : []
     assert.deepEqual(a.inputEvents, [])
     assert.deepEqual(b.inputEvents, [...expected, { id: 'code', value: 'cedar' }])
-    assert.deepEqual(b.values, { note: enabled ? '' : 'cedar', code: 'cedar' })
+    assert.deepEqual(b.values, { note: expectStaleWrite ? 'cedar' : '', code: 'cedar' })
     assert.equal(a.focused, false)
     assert.equal(b.focused, true)
     assert.equal(b.focus, 'code')
     assert.deepEqual(sourceEvents, [])
-    const oldClick = queued || !enabled
+    const oldClick = queued || expectStaleWrite
     assert.deepEqual(desktop.dispatches, [
-      ...(oldClick ? ['move', 'click'] : []), ...(!enabled ? ['type'] : []), 'click', 'type',
+      ...(oldClick ? ['move', 'click'] : []), ...(expectStaleWrite ? ['type'] : []), 'click', 'type',
     ].map(action => ({ action, target: 'destination' })))
     assert.deepEqual(events, [
-      ...(oldClick ? [...interaction('note').slice(0, enabled ? 2 : 3), { kind: 'focusout', id: 'note', focus: '' }] : []),
+      ...(oldClick ? [...interaction('note').slice(0, expectStaleWrite ? 3 : 2), { kind: 'focusout', id: 'note', focus: '' }] : []),
       ...interaction('code'),
     ])
-    assert.deepEqual(frames.map(frame => frame.step), enabled && !queued ? [1, 1] : [1, 2])
+    assert.deepEqual(frames.map(frame => frame.step), oldClick ? [1, 2] : [1, 1])
     // This fixture hashes the active tab and field values, not layout or pixels.
     // Moving the target alone cannot invalidate that hash.
-    assert.equal(frames[0].hash === frames[1].hash, enabled)
+    assert.equal(frames[0].hash === frames[1].hash, !expectStaleWrite)
     assert.ok(marks.start <= marks.freshReply && marks.freshReply <= marks.corrected && marks.corrected <= marks.complete)
     if (queued) assert.ok(marks.oldReply <= marks.clicked && marks.clicked <= marks.start &&
       marks.start <= marks.ack && marks.ack <= marks.freshReply)
@@ -664,13 +672,13 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     else assert.ok(marks.oldReply <= marks.freshReply)
     if (onsetRace) {
       assert.ok(marks.upload <= marks.asrStart && marks.asrEnd <= marks.freshReply)
-      assert.equal(marks.staleWrite === undefined, enabled)
+      assert.equal(marks.staleWrite !== undefined, expectStaleWrite)
       assert.ok(desktop.dispatches.every(d => d.target === 'destination'))
     }
     const elapsed = time => time == null ? null : +(time - marks.start).toFixed(1)
     return {
       trial, enabled, modelTailDelayMs, status: result.status, frames, captures: desktop.captures,
-      phase: onsetRace ? (modelTailDelayMs < 500 ? 'speaking' : 'hangover')
+      phase: onsetRace ? (duringAsr ? 'asr' : modelTailDelayMs < 500 ? 'speaking' : 'hangover')
         : queued ? 'click-awaiting-ack' : 'before-reply', dispatches: desktop.dispatches,
       ...(onsetRace && { fault, attempts: marks.attempts, deliveredMs: elapsed(marks.delivered),
         onsetMs: elapsed(marks.onset), uploadMs: elapsed(marks.upload),
@@ -719,6 +727,9 @@ try {
       if (onsetRace) {
         for (const fault of ['lost', 'stalled']) {
           rows.push(await checkVoiceMicro(connection.request, true, trial, 350, false, fault))
+        }
+        for (const delayMs of [350, 1100]) {
+          rows.push(await checkVoiceMicro(connection.request, true, trial, delayMs, false, 'both-lost'))
         }
       }
       continue

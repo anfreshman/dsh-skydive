@@ -61,6 +61,39 @@ test('voice onset is opt-in and binds a recording to the running task', options,
   assert.equal(f.actions[0].expectedFrameGen, 2)
 })
 
+test('onset progress distinguishes recording, recognition and a fresh-screen handoff', options, async t => {
+  const f = setup(t)
+  f.engine.updateConfig({ voiceOnsetHold: true })
+  const transcribed = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const { post, dispose } = voiceServer(f.engine, () => {
+    started.resolve()
+    return transcribed.promise
+  })
+  t.after(dispose)
+  const phases = []
+  f.engine.on('event', event => {
+    if (event.type === 'state' && event.data.voiceProgress?.phase) phases.push(event.data.voiceProgress.phase)
+  })
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const scope = f.engine.getSnapshot().voiceOnsetScope
+  const id = 'v2_' + Date.now() + '_progress'
+  assert.equal((await post(onsetUrl(id, scope))).body.held, true)
+  assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recording')
+  f.tail.resolve('k left\ndone stale\n')
+  const upload = post('/skydive/voice/utterance?turn=' + encodeURIComponent(id) +
+    '&scope=' + encodeURIComponent(scope))
+  await started.promise
+  assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recognizing')
+  transcribed.resolve('改到上边')
+  assert.equal((await upload).body.intent, 'steer')
+  assert.equal((await run.promise).status, 'completed')
+  assert.ok(phases.includes('refreshing'), phases.join(','))
+  assert.equal(f.engine.getSnapshot().voiceProgress, null)
+  assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+})
+
 test('cancelling an onset is fail-closed and rejects a delayed recording', options, async t => {
   const f = setup(t)
   const { post, dispose } = voiceServer(f.engine, async () => '改到右边')
@@ -88,9 +121,9 @@ for (const reason of ['invalid WAV', 'lost upload', 'disconnect', 'settings chan
     t.after(dispose)
     f.engine.updateConfig({ voiceOnsetHold: true })
     const begin = f.engine.beginVoiceInputHold.bind(f.engine)
-    f.engine.beginVoiceInputHold = (target, ms) => {
+    f.engine.beginVoiceInputHold = (target, ms, awaitingUpload) => {
       assert.equal(ms, 32000)
-      return begin(target, reason === 'lost upload' ? 45 : ms)
+      return begin(target, reason === 'lost upload' ? 45 : ms, awaitingUpload)
     }
     const run = await f.engine.start('选择左边')
     await f.ready
