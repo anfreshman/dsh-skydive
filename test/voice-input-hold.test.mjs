@@ -45,11 +45,16 @@ async function candidateTask(t, opts = {}, config = {}) {
   const run = await engine.start('选择左边')
   await f.ready
   const scope = engine.voiceOnsetScope()
-  const candidate = async (at = Date.now(), target = scope) => {
-    const url = '/skydive/voice/candidate?at=' + at + '&scope=' + encodeURIComponent(target)
+  const candidate = async (at = Date.now(), target = scope, id = 'current') => {
+    const url = '/skydive/voice/candidate?at=' + at + '&scope=' + encodeURIComponent(target) + '&id=' + id
     return (await server.post(url, Buffer.alloc(0))).body.deferred
   }
-  return { ...f, scope, candidate, post: server.post, done: run.promise }
+  const adjust = async (event, at, target = scope, id = 'current') => {
+    const url = '/skydive/voice/candidate/' + event + '?at=' + at + '&scope=' + encodeURIComponent(target) + '&id=' + id
+    const { body } = await server.post(url, Buffer.alloc(0))
+    return event === 'end' ? body.released : body.extended
+  }
+  return { ...f, scope, candidate, adjust, post: server.post, done: run.promise }
 }
 
 for (const flag of ['voiceEarlyGuard', 'voiceOnsetHold', 'voiceInputHold', 'voiceMicroTurn']) {
@@ -86,6 +91,115 @@ test('a short sound delays input once without reporting a pause or invalidating 
   assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['left', 1]])
 })
 
+test('only matching silence can release a candidate and the original cooldown survives', options, async t => {
+  const f = await candidateTask(t)
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  assert.equal(await f.adjust('end', at), false)
+  assert.equal(await f.candidate(at), true)
+  t.mock.timers.tick(179)
+  assert.equal(await f.adjust('end', at), false)
+  t.mock.timers.tick(1)
+  assert.equal(await f.candidate(at, f.scope, 'duplicate'), false)
+  for (const event of ['end', 'resume']) {
+    assert.equal(await f.adjust(event, at, f.scope, 'duplicate'), false)
+    assert.equal(await f.adjust(event, at, f.scope, ''), false)
+    assert.equal(await f.adjust(event, at, 'other'), false)
+    assert.equal(await f.adjust(event, at - 1), false)
+    assert.equal(await f.adjust(event, 'invalid'), false)
+  }
+  assert.equal(await f.adjust('end', at), true)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+  assert.equal(await f.adjust('end', at), false)
+  assert.equal(await f.adjust('resume', at), false)
+  assert.equal(await f.candidate(), false)
+  t.mock.timers.reset()
+  f.tail.resolve('k left\ndone original\n')
+  assert.equal((await f.done).status, 'completed')
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['left', 1]])
+  assert.equal(f.captures(), 1)
+  assert.equal(f.calls.length, 1)
+})
+
+test('legacy candidates without an ID keep the fixed timeout', options, async t => {
+  const f = await candidateTask(t)
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  assert.equal(await f.candidate(at, f.scope, ''), true)
+  t.mock.timers.tick(180)
+  assert.equal(await f.adjust('end', at, f.scope, ''), false)
+  assert.equal(await f.adjust('resume', at), false)
+  t.mock.timers.tick(19)
+  assert.ok(f.engine._sessionCtx.voiceCandidate)
+  t.mock.timers.tick(1)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+  t.mock.timers.reset()
+  f.tail.resolve('k left\ndone original\n')
+  assert.equal((await f.done).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+})
+
+test('a replaced scope has a fresh cooldown and ignores adjustments from its predecessor', options, async t => {
+  const f = await candidateTask(t)
+  const at = Date.now()
+  assert.equal(await f.candidate(at), true)
+  f.engine.updateConfig({ voiceEarlyGuard: false })
+  f.engine.updateConfig({ voiceEarlyGuard: true })
+  const scope = f.engine.voiceOnsetScope()
+  assert.notEqual(scope, f.scope)
+  assert.equal(await f.candidate(at, scope), true)
+  assert.equal(await f.adjust('resume', at), false)
+  assert.equal(await f.adjust('resume', at, scope), true)
+  await f.engine.stop()
+  assert.equal((await f.done).status, 'stopped')
+})
+
+test('resumed voice extends existing waiters once, then expires without a recording', options, async t => {
+  const f = await candidateTask(t)
+  const at = Date.now() - 80
+  assert.equal(await f.candidate(at), true)
+  const original = f.engine._sessionCtx.voiceCandidate
+  f.tail.resolve('k left\ndone original\n')
+  await f.tailFinished
+  assert.equal(await f.adjust('end', at), false)
+  assert.equal(await f.adjust('resume', at), true)
+  assert.equal(await f.adjust('resume', at), false)
+  await delay(75)
+  assert.equal(await f.adjust('end', at), false)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, original)
+  assert.equal((await f.done).status, 'completed')
+  assert.ok(Date.now() - at >= 330)
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['left', 1]])
+  assert.equal(f.captures(), 1)
+  assert.equal(f.calls.length, 1)
+})
+
+test('late silence cannot release a later candidate or a confirmed recording', options, async t => {
+  const f = await candidateTask(t)
+  const old = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: old })
+  assert.equal(await f.candidate(old), true)
+  t.mock.timers.tick(180)
+  assert.equal(await f.adjust('end', old), true)
+  t.mock.timers.reset()
+  await delay(310)
+  const at = Date.now()
+  assert.equal(await f.candidate(at), true)
+  assert.equal(await f.adjust('end', old), false)
+  assert.equal(await f.adjust('resume', old), false)
+  assert.equal(await f.adjust('resume', at), true)
+  f.calls[0].onTextDelta('k left\n')
+  const url = onsetUrl('v2_' + Date.now() + '_resume', f.scope)
+  assert.equal((await f.post(url)).body.held, true)
+  assert.equal(await f.adjust('end', at), false)
+  assert.equal(await f.adjust('resume', at), false)
+  assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recording')
+  f.tail.resolve('done stale\n')
+  assert.equal((await f.post(url.replace('/onset', '/utterance'))).body.intent, 'steer')
+  assert.equal((await f.done).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+})
+
 for (const [label, text] of [['pre-move', 'c 10 20\nt stale\n'], ['streaming', 't stale'], ['done', 'done stale\n']]) {
   test('confirmed onset retires delayed ' + label + ' before recognition', options, async t => {
     const f = await candidateTask(t, { streaming: label === 'streaming' })
@@ -112,13 +226,16 @@ for (const reason of ['stop', 'takeover', 'settings']) {
   test('candidate releases immediately on ' + reason, options, async t => {
     const f = await candidateTask(t)
     const session = f.engine._sessionCtx
-    assert.equal(await f.candidate(), true)
+    const at = Date.now()
+    assert.equal(await f.candidate(at), true)
+    assert.equal(await f.adjust('resume', at), true)
     f.tail.resolve('k left\ndone stale\n')
     await f.tailFinished
     if (reason === 'takeover') f.engine.native.emit('preempt', { reason: 'physical_keyboard_takeover' })
     if (reason === 'stop') await f.engine.stop()
     if (reason === 'settings') f.engine.updateConfig({ voiceEarlyGuard: false })
     assert.equal(session.voiceCandidate, null)
+    assert.equal(await f.adjust('end', at), false)
     assert.equal(await f.candidate(), false)
     const status = { stop: 'stopped', takeover: 'paused_takeover', settings: 'completed' }
     assert.equal((await f.done).status, status[reason])

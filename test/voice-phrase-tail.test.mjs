@@ -46,7 +46,7 @@ async function fixture(enabled, scope = '', respond, { early, prime = true } = {
         method: options.method, path: url.pathname, phase: url.searchParams.get('phase'),
         turn: url.searchParams.get('turn'), body: options.body,
         scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
-        at: url.searchParams.get('at'),
+        at: url.searchParams.get('at'), id: url.searchParams.get('id'),
       })
       if (url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) {
         return respond ? respond(calls.length) : acknowledgement(true)
@@ -81,7 +81,10 @@ async function fixture(enabled, scope = '', respond, { early, prime = true } = {
       fn()
     }
   }
-  return { calls, voice, pause, speak, expire }
+  const background = n => feed(Int16Array.from(tone, x => x / 32), n)
+  return { calls, voice, pause, speak, background, expire, batchSilence(n) {
+    for (let i = 0; i < n; i++) sandbox.feed(silence)
+  } }
 }
 
 function acknowledgement(held) {
@@ -122,6 +125,7 @@ test('two strong frames send metadata only, preserving seven-frame onset and WAV
   assert.equal(calls[0].path, '/skydive/voice/candidate')
   assert.equal(calls[0].method, 'POST')
   assert.equal(calls[0].scope, 'run+1')
+  assert.ok(calls[0].id)
   assert.equal(calls[0].at, String(1700000000000 + 26 * 20))
   assert.equal(calls[0].body, undefined)
   assert.equal(calls[0].turn, null)
@@ -137,7 +141,7 @@ test('two strong frames send metadata only, preserving seven-frame onset and WAV
   utterance(calls[2], calls[1].turn, phraseFrames + 24)
 })
 
-test('short noises cannot record or upload, and candidates cool down for 300 ms', async () => {
+test('short noises cannot record or upload, and resumed candidates wait for the 340 ms deadline', async () => {
   const { calls, speak, pause, voice } = await fixture(false, 'active', null, { early: true, prime: false })
   speak(1)
   pause(1)
@@ -146,14 +150,113 @@ test('short noises cannot record or upload, and candidates cool down for 300 ms'
   speak(1)
   pause(2)
   speak(2)
-  assert.equal(calls.length, 1)
-  pause(9)
+  assert.equal(calls.length, 2)
+  pause(11)
   speak(2)
   pause(24)
-  assert.deepEqual(calls.map(c => c.path), ['/skydive/voice/candidate', '/skydive/voice/candidate'])
-  assert.equal(Number(calls[1].at) - Number(calls[0].at), 300)
+  assert.deepEqual(calls.map(c => c.path), ['/skydive/voice/candidate', '/skydive/voice/candidate/resume',
+    '/skydive/voice/candidate', '/skydive/voice/candidate/end'])
+  assert.equal(calls[1].at, calls[0].at)
+  assert.equal(calls[3].at, calls[2].at)
+  assert.equal(Number(calls[2].at) - Number(calls[0].at), 340)
   assert.equal(voice.getState().speaking, false)
   assert.equal(voice.flushNow(), false)
+})
+
+test('a burst inside an extended wait does not consume the next candidate cooldown', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false })
+  f.speak(2)
+  f.pause(2)
+  f.speak(2)
+  f.pause(9)
+  f.speak(2) // 300 ms, the engine is still waiting
+  assert.equal(f.calls.length, 2)
+  f.pause(1)
+  f.speak(2) // 360 ms, a new candidate can be accepted
+  assert.equal(f.calls.length, 3)
+  assert.equal(Number(f.calls[2].at) - Number(f.calls[0].at), 360)
+})
+
+test('ordinary silence release retains a 300 ms cooldown', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false })
+  f.speak(2)
+  f.pause(13)
+  f.speak(2)
+  assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate', '/skydive/voice/candidate/end',
+    '/skydive/voice/candidate'])
+})
+
+for (const [burst, gap, noise] of [[2, 8, true], [3, 7, false], [4, 6, true]]) {
+  test('a strong return at 180 ms extends even after ' + burst + ' voiced frames and ' +
+    (noise ? 'soft background sound' : 'silence'), async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false })
+    f.speak(burst)
+    if (noise) f.background(gap)
+    else f.pause(gap)
+    assert.equal(f.calls.length, 1)
+    f.speak(1)
+    assert.equal(f.calls[1]?.path, '/skydive/voice/candidate/resume')
+    assert.equal(f.voice.getState().speaking, false)
+    f.speak(6)
+    assert.equal(f.calls[2].path, '/skydive/voice/onset')
+  })
+}
+
+test('isolated two-frame bursts require nine quiet frames and 180 ms before release', async () => {
+  for (const batched of [true, false]) {
+    const f = await fixture(false, 'run+1', null, { early: true, prime: false })
+    f.speak(2)
+    if (batched) f.batchSilence(9)
+    f.pause(8)
+    assert.equal(f.calls.length, 1)
+    f.pause(1)
+    assert.equal(f.calls.length, 2)
+    f.pause(10)
+    assert.equal(f.calls.length, 2)
+    assert.deepEqual(f.calls[1], { ...f.calls[0], path: '/skydive/voice/candidate/end' })
+  }
+})
+
+for (const gap of [1, 3, 6]) {
+  test('two resumed voiced frames after ' + gap * 20 + ' ms preserve normal recording', async () => {
+    const f = await fixture(false, 'run+1', null, { early: true, prime: false })
+    f.speak(2)
+    f.pause(gap)
+    f.speak(1, true)
+    assert.equal(f.calls.length, 1)
+    f.speak(1, true)
+    assert.deepEqual(f.calls[1], { ...f.calls[0], path: '/skydive/voice/candidate/resume' })
+    f.speak(4)
+    assert.equal(f.calls.length, 2)
+    f.speak(1)
+    assert.equal(f.calls[2].path, '/skydive/voice/onset')
+    assert.equal(f.voice.getState().speaking, true)
+  })
+}
+
+test('a longer burst or a single weak returning frame rules out early release', async () => {
+  for (const gap of [0, 1]) {
+    const f = await fixture(false, 'active', null, { early: true, prime: false })
+    f.speak(2)
+    f.pause(gap)
+    f.speak(1, true)
+    f.pause(20)
+    assert.equal(f.calls.length, 1)
+  }
+})
+
+test('switching runs and stopping the microphone discard outstanding candidate evidence', async () => {
+  for (const restart of [true, false]) {
+    const f = await fixture(false, 'first', null, { early: true, prime: false })
+    f.speak(2)
+    f.pause(5)
+    if (restart) {
+      f.voice.stop()
+      await f.voice.start()
+    } else f.voice.setVoiceSnapshot({ config: { voiceEarlyGuard: true }, voiceOnsetScope: 'next' })
+    f.pause(20)
+    assert.equal(f.calls.length, 1)
+  }
 })
 
 for (const [reason, scope, early, quiet] of [
@@ -182,6 +285,50 @@ test('a new run resets both candidate cooldown and partial evidence', async () =
   speak(1)
   assert.deepEqual(calls.map(c => c.scope), ['first', 'second'])
   assert.ok(calls.every(c => c.path.endsWith('/candidate')))
+})
+
+test('a task boundary cannot combine five old frames and two new ones into a recording', async () => {
+  const f = await fixture(false, 'first', null, { early: true, prime: false })
+  f.speak(5)
+  f.voice.setVoiceSnapshot({ config: { voiceEarlyGuard: true }, voiceOnsetScope: 'next' })
+  f.speak(2)
+  assert.equal(f.voice.getState().speaking, false)
+  assert.deepEqual(f.calls.map(c => c.scope), ['first', 'next'])
+  f.speak(5)
+  assert.equal(f.voice.getState().speaking, true)
+  assert.equal(f.calls[2].scope, 'next')
+  assert.equal(f.voice.flushNow(), true)
+  utterance(f.calls[3], f.calls[2].turn, 7)
+})
+
+test('a 140 ms pause resumes and extends the guard before ordinary onset', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false })
+  f.speak(2)
+  f.pause(7)
+  f.speak(7)
+  assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
+    '/skydive/voice/candidate/resume', '/skydive/voice/onset'])
+})
+
+test('a 160 ms quiet gap resumes and extends the guard before ordinary onset', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false })
+  f.speak(2)
+  f.pause(8)
+  f.speak(1)
+  assert.equal(f.calls[1].path, '/skydive/voice/candidate/resume')
+  assert.equal(f.voice.getState().speaking, false)
+  f.speak(6)
+  assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
+    '/skydive/voice/candidate/resume', '/skydive/voice/onset'])
+})
+
+test('a 180 ms pause may release a candidate before speech returns', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false })
+  f.speak(2)
+  f.pause(9)
+  f.speak(7)
+  assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
+    '/skydive/voice/candidate/end', '/skydive/voice/onset'])
 })
 
 test('restarting the microphone discards a single strong frame from the old capture', async () => {

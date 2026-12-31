@@ -59,7 +59,8 @@ async function trial(phrase, expectedKey) {
       onset = server.post(url)
       oldReply = delay(50).then(() => f.tail.resolve('k enter\ndone stale\n'))
       return onset
-    }, early, { onCandidate(url) {
+    }, early, { onCandidateEnd: url => server.post(url, Buffer.alloc(0)),
+      onCandidateResume: url => server.post(url, Buffer.alloc(0)), onCandidate(url) {
       const time = performance.now()
       const response = server.post(url, Buffer.alloc(0))
       candidates.push({ time, response })

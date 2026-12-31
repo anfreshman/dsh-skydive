@@ -1,7 +1,7 @@
 /**
  * Two isolated Chrome tabs, real browser focus/input/JPEG, modeled OS window
  * enumeration, activation delay and screen diff, scripted model. No native input.
- * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn|--voice-direction|--voice-input-hold|--voice-onset-hold|--voice-onset-window] [chrome-or-edge-executable]
+ * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn|--voice-direction|--voice-input-hold|--voice-onset-hold|--voice-onset-window|--voice-gap-window] [chrome-or-edge-executable]
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -20,10 +20,12 @@ const waitTakeover = process.argv.includes('--wait-takeover')
 const voiceMicro = process.argv.includes('--voice-micro-turn')
 const directionRace = process.argv.includes('--voice-direction')
 const inputRace = process.argv.includes('--voice-input-hold')
-const onsetWindowRace = process.argv.includes('--voice-onset-window')
+const gapRace = process.argv.includes('--voice-gap-window')
+const onsetWindowRace = process.argv.includes('--voice-onset-window') || gapRace
 const onsetRace = process.argv.includes('--voice-onset-hold') || onsetWindowRace
 const voiceRace = directionRace || inputRace || onsetRace
-assert.ok([takeover, waitTakeover, voiceMicro, directionRace, inputRace, process.argv.includes('--voice-onset-hold'), onsetWindowRace].filter(Boolean).length <= 1, 'Choose a single experiment')
+assert.ok([takeover, waitTakeover, voiceMicro, directionRace, inputRace, process.argv.includes('--voice-onset-hold'),
+  process.argv.includes('--voice-onset-window'), gapRace].filter(Boolean).length <= 1, 'Choose a single experiment')
 const browser = [process.argv.slice(2).find(arg => !arg.startsWith('--')),
   join(process.env.ProgramFiles || 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
@@ -425,7 +427,7 @@ const tone = Buffer.from(Int16Array.from({ length: 25 * 320 },
 // steer asks for the right field. With the experiment enabled the engine must
 // abandon that reply and capture a fresh frame. The browser itself is real,
 // while voice recognition and model output remain scripted.
-async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false, fault = '', flushAfterMs = null, early = false) {
+async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false, fault = '', flushAfterMs = null, early = false, gap = null) {
   // Losing both routes leaves only the WAV upload as a barrier.
   // Check the actual timing below before attributing a write to either phase.
   const holdBeforeUpload = enabled && fault !== 'all-lost'
@@ -549,7 +551,17 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       server = voiceServer(engine, transcribe)
       let onset, candidate
       const attempts = [], syncs = []
-      const { path, wav } = await endpoint(tone, engine.getSnapshot(), url => {
+      const pcm = gap ? Buffer.from(tone) : tone
+      if (gap) pcm.fill(0, 40 * 32, (40 + gap.ms) * 32)
+      let followup
+      function adjust(url) {
+        marks.adjustedAt = performance.now()
+        marks.event = url.includes('/resume?') ? 'resume' : 'end'
+        if (gap && !gap.adaptive) return
+        followup = server.post(url, Buffer.alloc(0))
+        return followup
+      }
+      const { path, wav } = await endpoint(pcm, engine.getSnapshot(), url => {
         attempts.push(url)
         marks.onset ??= performance.now()
         if (fault === 'both-lost' || fault === 'all-lost') throw new Error('Notification lost')
@@ -560,7 +572,7 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
         marks.delivered = performance.now()
         onset = server.post(url)
         return onset
-      }, true, { flushAfterMs, onCandidate(url) {
+      }, true, { flushAfterMs, onCandidateEnd: adjust, onCandidateResume: adjust, onCandidate(url) {
         marks.candidate = performance.now()
         candidate = server.post(url)
         return candidate
@@ -576,6 +588,11 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       if (early) {
         assert.equal((await candidate).body.deferred, true)
         assert.ok(marks.candidate < marks.delivered)
+      }
+      if (gap) {
+        assert.ok(marks.candidate < marks.oldReply && marks.oldReply < marks.delivered)
+        const response = (await followup)?.body
+        marks.adjusted = response?.extended ?? response?.released ?? false
       }
       assert.equal(syncs.length, Number(['both-lost', 'both-stalled', 'bad-ack', 'all-lost'].includes(fault)))
       if (syncs.length) {
@@ -676,7 +693,11 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     if (onsetWindowRace) {
       assert.equal(inputStarts.length, desktop.dispatches.length)
       assert.deepEqual(oldActions, ['move', 'click', 'type'].slice(0, oldActions.length))
-      if (enabled) assert.ok(inputStarts.slice(0, -2).every(time => time < (marks.candidate ?? marks.delivered)))
+      if (gap) {
+        // A fixed or shortened guard can expire before ordinary onset.
+        // Count every stale action in that interval, including partial clicks.
+        assert.ok(inputStarts.slice(0, -2).every(time => time >= marks.oldReply && time < marks.delivered))
+      } else if (enabled) assert.ok(inputStarts.slice(0, -2).every(time => time < (marks.candidate ?? marks.delivered)))
       else assert.equal(oldActions.length, 3)
       assert.ok(inputStarts.at(-2) >= marks.freshReply)
     }
@@ -723,6 +744,8 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
         onsetMs: elapsed(marks.onset), uploadMs: elapsed(marks.upload),
         staleWriteMs: elapsed(marks.staleWrite), asrStartMs: elapsed(marks.asrStart), asrEndMs: elapsed(marks.asrEnd),
         uploadToWriteMs: +(marks.corrected - marks.upload).toFixed(1), focus: b.focus, voiceIntent: voice.intent }),
+      ...(gap && { gapMs: gap.ms, adaptive: gap.adaptive, event: marks.event ?? null,
+        eventMs: elapsed(marks.adjustedAt), accepted: marks.adjusted }),
       ...(onsetWindowRace && { early, candidateMs: elapsed(marks.candidate), oldActions, inputStartsMs: inputStarts.map(elapsed),
         guardBeforeOldReply: (marks.candidate ?? marks.delivered) < marks.oldReply,
         guardBeforeFirstInput: (marks.candidate ?? marks.delivered) < inputStarts[0] }),
@@ -760,6 +783,14 @@ try {
   connection = await connect()
   const rows = []
   for (let trial = 1; trial <= 3; trial++) {
+    if (gapRace) {
+      for (const ms of [80, 120, 140, 160, 180, 200]) {
+        for (const adaptive of trial % 2 ? [false, true] : [true, false]) {
+          rows.push(await checkVoiceMicro(connection.request, true, trial, 100, false, '', null, true, { ms, adaptive }))
+        }
+      }
+      continue
+    }
     if (voiceRace) {
       for (const delayMs of onsetWindowRace ? [50, 100, 130, 160] : onsetRace ? [250, 690, 880] : [50, 400]) {
         if (onsetWindowRace) {

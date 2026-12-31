@@ -9,7 +9,9 @@ const replyDelayMs = 80
 const burst = Buffer.from(Int16Array.from({ length: 2 * 320 },
   (_, i) => i % 320 < 240 ? 6000 * Math.sin(i * Math.PI / 16) : 0).buffer)
 
-async function sample(early, trial) {
+async function sample(arm, trial) {
+  const early = arm !== 'disabled'
+  const adaptive = arm === 'adaptive'
   const f = fixture({ enabled: true })
   const { engine } = f
   engine.updateConfig({ voiceInputHold: true, voiceOnsetHold: true, voiceEarlyGuard: early })
@@ -17,6 +19,8 @@ async function sample(early, trial) {
   engine.voiceInterpretImpl = async () => { interpretations++; return JSON.stringify({ intent: 'ignore' }) }
   const http = voiceServer(engine, async () => { transcriptions++; return '' })
   const candidates = []
+  const ends = []
+  let resumes = 0
   let timer, watchdog
   async function run() {
     const task = await engine.start('选择右边')
@@ -34,13 +38,27 @@ async function sample(early, trial) {
       onCandidate(url) {
         const time = performance.now()
         const response = http.post(url, Buffer.alloc(0))
-        candidates.push({ time, response })
+        candidates.push({ url, time, response })
         return response
+      },
+      onCandidateEnd(url) {
+        const time = performance.now()
+        const response = adaptive ? http.post(url, Buffer.alloc(0)) : undefined
+        ends.push({ url, time, response })
+        return response
+      },
+      onCandidateResume(url) {
+        resumes++
+        if (adaptive) return http.post(url, Buffer.alloc(0))
       },
     })
     const [result, reply] = await Promise.all([task.promise, f.tailFinished, audio])
     assert.equal(result.status, 'completed', result.summary)
     assert.equal(candidates.length, Number(early))
+    // A batched or late audio callback can skip the 180–200 ms window.
+    // Keep those trials and check that the fixed guard still held.
+    assert.ok(ends.length <= Number(early))
+    assert.equal(resumes, 0)
     assert.equal(onsets, 0)
     assert.equal(transcriptions, 0)
     assert.equal(interpretations, 0)
@@ -48,15 +66,33 @@ async function sample(early, trial) {
     assert.equal(f.captures(), 1)
     assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['right', 1]])
     const key = f.actions[0].ts
+    let released = false
     if (early) {
-      const { time, response } = candidates[0]
+      const { url, time, response } = candidates[0]
+      const end = ends[0]
+      const candidateUrl = new URL(url, 'http://fixture.invalid')
       assert.equal((await response).body.deferred, true)
       assert.ok(time < reply && reply < time + 200, 'Reply missed the candidate window')
-      assert.ok(key >= time + 190, 'Key escaped before the candidate expired')
+      if (end) {
+        const endUrl = new URL(end.url, candidateUrl)
+        assert.equal(endUrl.pathname, candidateUrl.pathname + '/end')
+        for (const field of ['at', 'scope', 'id']) {
+          assert.ok(candidateUrl.searchParams.get(field), 'Missing candidate ' + field)
+          assert.equal(endUrl.searchParams.get(field), candidateUrl.searchParams.get(field))
+        }
+        assert.ok(end.time >= time + 179, 'End notification arrived before the 180 ms floor')
+        if (adaptive) {
+          released = (await end.response).body.released
+          assert.equal(typeof released, 'boolean')
+          if (released) assert.ok(key >= end.time, 'Key escaped before the end notification')
+        }
+      }
+      if (!released) assert.ok(key >= time + 190, 'Key escaped before the fixed candidate expired')
     }
     return {
-      trial, candidateMs: ms(candidates[0]?.time), replyMs: ms(reply), keyMs: ms(key),
-      waitMs: +(key - reply).toFixed(2), onsets, transcriptions, interpretations,
+      trial, candidateMs: ms(candidates[0]?.time), endMs: ms(ends[0]?.time), replyMs: ms(reply), keyMs: ms(key),
+      released, fixedFallback: adaptive && !released,
+      waitMs: +(key - reply).toFixed(2), resumes, onsets, transcriptions, interpretations,
       captures: f.captures(), modelCalls: f.calls.length, actions: f.actions.length,
     }
   }
@@ -73,16 +109,29 @@ async function sample(early, trial) {
   }
 }
 
-const runs = [false, true].map(early => ({ early, samples: [] }))
-for (let trial = 1; trial <= 5; trial++) {
-  for (const arm of runs) arm.samples.push(await sample(arm.early, trial))
+const runs = ['disabled', 'fixed', 'adaptive'].map(arm => ({ arm, samples: [] }))
+const orders = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0], [0, 2, 1], [1, 0, 2]]
+for (const [index, order] of orders.entries()) {
+  for (const armIndex of order) {
+    const run = runs[armIndex]
+    run.samples.push(await sample(run.arm, index + 1))
+  }
 }
-for (const arm of runs) {
-  const median = field => arm.samples.map(s => s[field]).sort((a, b) => a - b)[2]
-  arm.medianKeyMs = median('keyMs')
-  arm.medianWaitMs = median('waitMs')
+for (const run of runs) {
+  const median = field => {
+    const sorted = run.samples.map(s => s[field]).sort((a, b) => a - b)
+    return +((sorted[2] + sorted[3]) / 2).toFixed(2)
+  }
+  run.medianKeyMs = median('keyMs')
+  run.medianWaitMs = median('waitMs')
 }
+const [disabled, fixed, adaptive] = runs
+const difference = (a, b) => +(a.medianKeyMs - b.medianKeyMs).toFixed(2)
 console.log(JSON.stringify({
-  scope: 'Two paced 20 ms tone frames then silence. Timed from client fixture launch. In-memory key and scripted model. Cost per synthetic trigger, not frequency.',
-  replyDelayMs, extraMedianKeyMs: +(runs[1].medianKeyMs - runs[0].medianKeyMs).toFixed(2), runs,
+  scope: 'Two paced 20 ms tone frames then silence. In-memory key and scripted model. Timed from client fixture launch. Fixed arm drops end and resume messages.',
+  replyDelayMs,
+  fixedExtraMedianKeyMs: difference(fixed, disabled),
+  adaptiveExtraMedianKeyMs: difference(adaptive, disabled),
+  adaptiveGainVsFixedMs: difference(fixed, adaptive),
+  runs,
 }, null, 2))

@@ -8,7 +8,9 @@ const voiceSource = client.slice(client.indexOf('function encodePcm16Wav('), cli
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
 // Simulated 20 ms frames use the real client VAD, pre-roll and encoder.
-export async function endpoint(pcm, snapshot, onStart, paced = false, { onSync, onCandidate, flushAfterMs, expectUploads = 1 } = {}) {
+export async function endpoint(pcm, snapshot, onStart, paced = false, {
+  onSync, onCandidate, onCandidateEnd, onCandidateResume, flushAfterMs, expectUploads = 1,
+} = {}) {
   const uploads = []
   const node = { connect() {}, disconnect() {} }
   const sandbox = {
@@ -22,6 +24,8 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, { onSync, 
     } },
     async fetch(path, options) {
       if (path.includes('/voice/candidate?')) await onCandidate?.(path)
+      if (path.includes('/voice/candidate/end?')) await onCandidateEnd?.(path)
+      if (path.includes('/voice/candidate/resume?')) await onCandidateResume?.(path)
       if (path.includes('/voice/onset?')) {
         const { status, body } = await onStart(path)
         return { ok: status === 200, json: async () => body }
