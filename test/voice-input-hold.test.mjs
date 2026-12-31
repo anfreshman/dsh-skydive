@@ -445,6 +445,80 @@ test('onset progress distinguishes recording, recognition and a fresh-screen han
   assert.deepEqual(f.actions.map(a => a.combo), ['up'])
 })
 
+for (const scenario of ['empty', 'ignored', 'missing notification', 'ordinary onset', 'disabled', 'correction', 'stop']) {
+  test('joined recording fallback: ' + scenario, options, async t => {
+    const f = setup(t)
+    f.engine.updateConfig({ voiceOnsetHold: true, voiceEarlyGuard: true, voiceSplitOnset: scenario !== 'disabled' })
+    f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'ignore' })
+    const text = ({ empty: '', correction: '改到上边', stop: '停止任务' })[scenario] ?? '登记任务'
+    const started = Promise.withResolvers()
+    const transcript = Promise.withResolvers()
+    const { post, dispose } = voiceServer(f.engine, () => {
+      started.resolve()
+      return transcript.promise
+    })
+    t.after(dispose)
+    const run = await f.engine.start('选择右边')
+    await f.ready
+    const path = onsetUrl('v2_' + Date.now() + '_joined', f.engine.voiceOnsetScope()) +
+      (scenario === 'ordinary onset' ? '' : '&joined=1')
+    if (scenario !== 'missing notification') assert.equal((await post(path)).body.held, true)
+    const upload = post(path.replace('/onset', '/utterance'))
+    await started.promise
+    f.tail.resolve('k enter\ndone obsolete\n')
+    await f.tailFinished
+    transcript.resolve(text)
+    const { body } = await upload
+    const result = await run.promise
+    const pause = ['empty', 'ignored', 'missing notification'].includes(scenario)
+    assert.equal(result.status, pause ? 'paused_takeover' : scenario === 'stop' ? 'stopped' : 'completed')
+    if (pause) {
+      assert.equal(body.snapshot.preemptReason, 'voice_input_failed')
+      assert.equal(body.snapshot.voiceInputPending, false)
+      assert.equal(f.calls.length, 1)
+    }
+    assert.deepEqual(f.actions.map(a => a.combo), pause || scenario === 'stop' ? [] :
+      [scenario === 'correction' ? 'up' : 'right'])
+  })
+}
+
+for (const scenario of ['pending stop', 'newer steer', 'older steer', 'older retarget', 'late unclear upload', 'queued old steer']) {
+  test('unclear joined recording preserves concurrent voice ordering: ' + scenario, options, async t => {
+    const f = setup(t)
+    f.engine.updateConfig({ voiceOnsetHold: true, voiceEarlyGuard: true, voiceSplitOnset: true })
+    f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'retarget', newGoal: '更换任务' })
+    const newerSteer = scenario === 'newer steer' || scenario === 'late unclear upload'
+    const otherText = scenario === 'pending stop' ? '停止任务' : scenario === 'older retarget' ? '更换任务' : '改到上边'
+    const late = scenario === 'late unclear upload' || scenario === 'queued old steer'
+    const texts = late ? [otherText, ''] : ['', otherText]
+    const { post, dispose } = voiceServer(f.engine, async () => texts.shift())
+    t.after(dispose)
+    const run = await f.engine.start('选择右边')
+    await f.ready
+    const now = Date.now(), scope = f.engine.voiceOnsetScope()
+    const joined = onsetUrl('v2_' + (now - (newerSteer ? 500 : 0)) + '_unclear', scope) + '&joined=1'
+    const other = onsetUrl('v2_' + (now - (newerSteer ? 0 : 500)) + '_other', scope)
+    for (const url of [joined, other]) assert.equal((await post(url)).body.held, true)
+    f.tail.resolve('k enter\ndone obsolete\n')
+    const send = url => post(url.replace('/onset', '/utterance'))
+    await send(late ? other : joined)
+    assert.equal(f.engine.state.status, 'running')
+    assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+    assert.deepEqual(f.actions, [])
+    await send(late ? joined : other)
+    assert.equal((await run.promise).status, newerSteer ? 'completed' :
+      scenario === 'pending stop' ? 'stopped' : 'paused_takeover')
+    assert.deepEqual(f.actions.map(a => a.combo), newerSteer ? ['up'] : [])
+    assert.equal(f.engine.state.goal, '选择右边')
+    if (scenario === 'older steer' || scenario === 'queued old steer') {
+      const resumed = await f.engine.resume()
+      assert.equal((await resumed.promise).status, 'completed')
+      assert.doesNotMatch(f.calls.at(-1).turns[0].text, /LIVE_USER_VOICE.*改到上边/)
+      assert.deepEqual(f.actions.map(a => a.combo), ['right'])
+    }
+  })
+}
+
 function syncRecording(post, turn, scope, cancel = false) {
   return post('/skydive/pet/sync', Buffer.from(JSON.stringify({ voiceOnset: { turn, scope, cancel } })))
 }
@@ -640,9 +714,10 @@ test('out-of-order WAV and cancellation never leave an orphaned recording', opti
   const run = await f.engine.start('选择左边')
   await f.ready
   const scope = f.engine.getSnapshot().voiceOnsetScope
-  const a = onsetUrl('v2_' + Date.now() + '_cancel', scope)
-  const b = onsetUrl('v2_' + Date.now() + '_early', scope)
-  const c = onsetUrl('v2_' + Date.now() + '_keep', scope)
+  const now = Date.now()
+  const a = onsetUrl('v2_' + (now - 200) + '_cancel', scope)
+  const b = onsetUrl('v2_' + now + '_early', scope)
+  const c = onsetUrl('v2_' + (now - 100) + '_keep', scope)
   await post(a + '&cancel=1')
   assert.equal((await post(a)).body.held, false)
   assert.equal((await post(c)).body.held, true)

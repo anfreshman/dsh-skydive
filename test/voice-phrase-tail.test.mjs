@@ -48,6 +48,7 @@ async function fixture(enabled, scope = '', respond, { early, prime = true, vers
         scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
         at: url.searchParams.get('at'), id: url.searchParams.get('id'),
         profile: url.searchParams.get('profile'),
+        ...(url.searchParams.has('joined') && { joined: url.searchParams.get('joined') }),
       })
       if (url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) {
         return respond ? respond(calls.length) : acknowledgement(true)
@@ -379,6 +380,7 @@ test('a 240 ms silence after two tonal frames can resume without relaxing ordina
   assert.equal(f.calls[2].path, '/skydive/voice/onset')
   assert.equal(f.voice.flushNow(), true)
   utterance(f.calls[3], f.calls[2].turn, 21)
+  assert.equal(f.calls[3].joined, undefined)
   assert.deepEqual(Buffer.from(f.calls[3].body).subarray(44), Buffer.concat([
     Buffer.from(f.tone.buffer), Buffer.from(f.tone.buffer), Buffer.alloc(12 * 640),
     ...Array(7).fill(Buffer.from(f.harmonic.buffer)),
@@ -396,6 +398,8 @@ test('six voiced prefix frames keep a delayed resume inside the tonal candidate 
     '/skydive/voice/candidate/resume', '/skydive/voice/onset'])
   assert.equal(f.voice.flushNow(), true)
   utterance(f.calls[3], f.calls[2].turn, 22)
+  assert.equal(f.calls[2].joined, '1')
+  assert.equal(f.calls[3].joined, '1')
 })
 
 for (const gap of [10, 11, 12, 13]) {

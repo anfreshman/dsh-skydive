@@ -136,6 +136,8 @@ async function trial(phrase, expectedKey, source, version, split = false) {
         missedOnset: !onset, prefixRetained: false, passed: false }
     }
     const { wav, path } = upload
+    const joined = new URL(path, 'http://fixture.invalid').searchParams.get('joined') === '1'
+    if (joined) assert.ok(split)
     if (early) {
       assert.equal((await onset).body.held, true)
       await oldReply
@@ -163,7 +165,8 @@ async function trial(phrase, expectedKey, source, version, split = false) {
       ...(copy && { removedMs: (wav.length - copy.length) / 32, replayHeard: replay.text }),
       pcmMs: pcm.length / 32, uploadMs: (wav.length - 44) / 32, asrMs: body.stt?.sttMs,
       ...(candidateGuard && { notices }),
-      ...(interrupted && { version, split, deliveries, cutMs: cut / 32,
+      ...(interrupted && { version, split, joined, deliveries, cutMs: cut / 32,
+        pausedUnclear: result.status === 'paused_takeover' && result.preemptReason === 'voice_input_failed',
         prefixRetained: wav.subarray(44).includes(pcm.subarray(cut - 1280, cut + gapMs * 32 + 4 * 640)),
         stale: keys.includes('enter'), replyMs: +(replyTime - playbackStart).toFixed(1) }),
       ...(early && { onsetMs: +(onsetStart - playbackStart).toFixed(1),
