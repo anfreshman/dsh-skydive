@@ -688,3 +688,29 @@ node --test test/native-voice-cancel.test.mjs test/voice-phrase-tail.test.mjs te
 npm run build:native
 npm run test:isolated
 ```
+
+## v33 · 拖拽语音中断后的方向人工核对
+
+v33 新增默认关闭的 Windows 实验开关 `voiceDragConfirm`。启动任务前启用 `nativeTakeover`、`voiceMicroTurn`、`voiceInputHold`、`voiceOnsetHold`、`voiceFastDirection` 和 `voiceDragConfirm`，当语音暂停命中正在执行的受保护拖拽时，进入落点与方向核对。若另外启用 v32 的 `voiceEarlyGuard` 和 `voiceDragBrake`，合格的音频候选也能在确认开口前提前松手，并进入同一核对流程。没有命中受保护拖拽时，普通语音暂停沿用现有流程。
+
+拖拽被语音打断后，即使识别出「改到左边」等方向短句，也不会直接发送方向键。界面提示物件可能已在途中放下，要求先核对位置，再由用户明确点选方向。核对期间普通继续、静默恢复和语音改目标均不能绕过确认，停止操作仍可用。释放失败时仅提供重试释放，释放确认后仍要求选择方向。人工选择后才采集新画面，并在新帧上执行所选方向。按键或拖拽已经交给系统的部分无法撤回，松开鼠标可能已造成放置。
+
+### 模拟验证
+
+使用 Windows Huihui 合成中文、固定词表识别、脚本模型、模拟画面和键鼠，以及本机 JS/C# 管道。音频按 20 ms 帧送入。该基准中的人工选择由脚本立即完成，不含人类反应时间，也不模拟真实物件落点。
+
+Windows 方向场景重复 20 次。20/20 次在第一次方向动作前暂停，没有旧按键，随后均在人工选择后重新采集新帧并正确恢复。合成开口到释放确认的中位数为 68.36 ms。选择到新帧的中位数为 1.36 ms，选择到正确动作中位数为 2.35 ms。该组顶层 `correct: 0` 代表人工选择前没有自动完成正确方向，恢复结果单列为 20/20。
+
+14 个含故障注入的混合场景中，7 次进入方向核对，7/7 均在新帧上恢复，选择前没有旧按键。错误方向和旧回车均为 0。另有 2 次拖拽在语音暂停前已提交，不能撤回。其中 `already-sent` 是预先设置的阳性对照，拖拽提交早于音频起点约 4 ms。`lost-all` 则同时丢弃候选通知及同步，拖拽约 362 ms 已提交，直到开口后约 1243 ms 完整音频上传，才在约 1245 ms 确认释放，说明通知全丢时暂停会来得太晚。另有 1 次无关语音误暂停。人工核对可以避免错误方向继续发送，但不能保证在所有通知丢失场景下都来得及阻止已提交的拖拽。
+
+专项测试 219/219，`npm run test:isolated` 697/697，`git diff --check` 通过。没有真实麦克风、真实桌面输入或跨应用任务验证，不能据此声称已达到 OpenAI Skydive 水平。
+
+结果见 [Windows 方向确认基准](../../../outputs/skydive-v33-window-confirm.json)、[故障注入基准](../../../outputs/skydive-v33-confirm-dev.json)、[专项测试](../../../outputs/skydive-v33-targeted.txt) 和 [隔离套件](../../../outputs/skydive-v33-isolated.txt)。
+
+```powershell
+node bench/native-cancel-voice.mjs --windows-only --drag-brake --confirm-drag
+node bench/native-cancel-voice.mjs --drag-brake --confirm-drag
+node --test test/native-voice-cancel.test.mjs test/voice-input-hold.test.mjs test/voice-progress-ui.test.mjs
+npm run test:isolated
+git diff --check
+```

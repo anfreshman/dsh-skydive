@@ -9,6 +9,7 @@ import { endpoint } from './voice-vad-fixture.mjs'
 import { voiceServer } from './voice-upload-fixture.mjs'
 
 const voiceDragBrake = process.argv.includes('--drag-brake')
+const voiceDragConfirm = process.argv.includes('--confirm-drag')
 const windowsOnly = process.argv.includes('--windows-only')
 const now = () => performance.now()
 const ms = (a, b) => Number.isFinite(a - b) ? +(a - b).toFixed(2) : null
@@ -17,6 +18,7 @@ class VoicePipe extends PipeFixture {
   async capture() {
     const frameGen = ++trial.frames
     if (frameGen === 2) trial.fresh = now()
+    if (trial.selectedAt != null) trial.reviewFrame ??= { at: now(), frameGen }
     return { ok: true, frameGen, captureTs: Date.now(), hash: String(frameGen),
       changedPixels: 70, jpegBase64: Buffer.from('frame ' + frameGen).toString('base64'),
       foreground: { process: 'fixture', title: 'Voice drag test' }, elements: [] }
@@ -44,7 +46,7 @@ const engine = new SkydiveEngine({}, {
   platform: 'win32', native,
   config: { mode: 'external', maxSteps: 3, prewarmOnLoad: false, showOverlayHud: false,
     verifyBeforeDone: false, nativeTakeover: true, voiceMicroTurn: true, voiceInputHold: true,
-    voiceOnsetHold: true, voiceFastDirection: true, voiceFastStop: true, voiceEarlyGuard: true, voiceDragBrake },
+    voiceOnsetHold: true, voiceFastDirection: true, voiceFastStop: true, voiceEarlyGuard: true, voiceDragBrake, voiceDragConfirm },
   voiceInterpretImpl: async () => JSON.stringify({ intent: 'ignore' }),
   async streamImpl(request) {
     const t = trial
@@ -55,7 +57,8 @@ const engine = new SkydiveEngine({}, {
       request.onTextDelta(text)
       return { text }
     }
-    const guidance = request.turns[0].text.split('\n').find(line => line.startsWith('LIVE_USER_VOICE')) || ''
+    const prefix = t.selectedAt != null ? 'HUMAN_TAKEOVER_NACK:' : 'LIVE_USER_VOICE'
+    const guidance = request.turns[0].text.split('\n').find(line => line.startsWith(prefix)) || ''
     const direction = ({ 上: 'up', 下: 'down', 左: 'left', 右: 'right' })[guidance.match(/([上下左右])边/u)?.[1]]
     t.direction = direction
     const key = direction || 'right'
@@ -168,7 +171,7 @@ async function runCase({ name, steps, phrase = '改到上边', expected = 'up', 
       first.frame === 2 && t.fresh >= t.ack && t.fresh >= t.asr && result.status === 'completed'
     const correct = noise ? result.status === 'completed' && keys.length === 0 && drag.ok === true :
       name === 'stop' ? result.status === 'stopped' && keys.length === 0 : matched
-    return { name, steps, phrase, expected, trimMs: trim / 32, latency, override, heard: t.heard, intent: t.intent,
+    const row = { name, steps, phrase, expected, trimMs: trim / 32, latency, override, heard: t.heard, intent: t.intent,
       attempts: t.attempts, sync: t.sync, deferred: t.deferred, brakeRequested: t.brakeRequested, requests: t.requests,
       status: result.status, dragSent: drag.ok === true, dragError: drag.error, releases: stats.releases - before.releases,
       oldDragSent: (directed || name === 'stop') && drag.ok === true,
@@ -180,6 +183,32 @@ async function runCase({ name, steps, phrase = '改到上边', expected = 'up', 
       pauseToReleaseMs: ms(t.ack, t.pending), cancelToAckMs: ms(t.ack, t.cancel), uploadMs: ms(t.upload, t.start),
       asrMs: ms(t.asr, t.upload), asrToFrameMs: ms(t.fresh, t.asr), releaseToActionMs: ms(first?.at, t.ack),
       firstCorrectMs: directed && matched ? ms(first.at, t.start) : null }
+    // Freeze first-pass scoring. Only the simulated person sees the intended phrase.
+    row.waitingForReview = !!(result.voiceDragReview && result.voiceDirectionScope)
+    if (voiceDragConfirm && directed && result.status === 'paused_takeover' && row.waitingForReview) {
+      const direction = phrase.match(/^改到([上下左右])边$/u)?.[1]
+      assert.ok(direction, 'manual direction offered for a non-direction scenario')
+      const startIndex = t.actions.length
+      const body = Buffer.from(JSON.stringify({ scope: result.voiceDirectionScope, direction }))
+      t.selectedAt = now()
+      const response = await server.post('/skydive/voice/confirm-direction', body)
+      const accepted = response.status === 200 && response.body.ok === true
+      const resumed = accepted ? await engine._runPromise : engine.getSnapshot()
+      const afterReview = await native.ping()
+      assert.equal(afterReview.held, false)
+      const sent = t.actions.slice(startIndex).filter(a => a.ok)
+      assert.equal(afterReview.sends - stats.sends, sent.length)
+      const action = sent[0]
+      const frame = t.reviewFrame
+      const fresh = !!frame && frame.at >= t.selectedAt && frame.frameGen > row.frames &&
+        action?.frame === frame.frameGen && action.at >= frame.at
+      const success = accepted && resumed.status === 'completed' && !keys.length && fresh && sent.length === 1 &&
+        action.action === 'key' && action.key === expected && t.direction === expected
+      row.review = { direction, accepted, status: resumed.status, noPriorKeys: !keys.length, fresh, success,
+        keys: sent.filter(a => a.action === 'key').map(a => a.key), frame: frame?.frameGen,
+        selectionToFrameMs: ms(frame?.at, t.selectedAt), selectionToActionMs: ms(action?.at, t.selectedAt) }
+    }
+    return row
   } finally {
     t.tail.resolve()
     server.dispose()
@@ -194,8 +223,9 @@ try {
     }
   }
   const count = key => rows.filter(row => row[key]).length
-  const median = key => {
-    const values = rows.map(row => row[key]).filter(Number.isFinite).sort((a, b) => a - b)
+  const reviews = rows.flatMap(row => row.review ? [row.review] : [])
+  const median = (key, source = rows) => {
+    const values = source.map(row => row[key]).filter(Number.isFinite).sort((a, b) => a - b)
     const mid = Math.floor(values.length / 2)
     return values.length ? +((values[mid] + values[(values.length - 1) >> 1]) / 2).toFixed(2) : null
   }
@@ -204,6 +234,10 @@ try {
     timing: 'From first 20 ms PCM block with RMS >= 0.005. Pause = first voiceInputPending state, release = first cancel ACK. Negative onsetToPause means pause before confirmed VAD. Actions measured at ACK.',
     scoring: 'correct scores final behavior separately from prior drag commits. wrong-asr substitutes a valid wrong transcript. lost-onset drops retries and sync, lost-all also drops candidate notices. Motion before release and actual drop effects are not simulated.',
     voiceDragBrake, windowsOnly, cases: rows.length, correct: count('correct'), staleEnter: count('staleEnter'),
+    ...(voiceDragConfirm && { voiceDragConfirm, reviewScoring: 'Top-level scores and row timings precede manual choice. Review uses the intended direction immediately, without human reaction time.',
+      reviews: reviews.length, noPriorKeys: reviews.filter(r => r.noPriorKeys).length,
+      freshAfterSelection: reviews.filter(r => r.fresh).length, recovered: reviews.filter(r => r.success).length,
+      selectionToFrameMedianMs: median('selectionToFrameMs', reviews), selectionToActionMedianMs: median('selectionToActionMs', reviews) }),
     ...(windowsOnly && { medians: Object.fromEntries(['pauseMs', 'releaseMs', 'pauseToReleaseMs', 'asrToFrameMs',
       'firstCorrectMs'].map(key => [key, median(key)])) }),
     oldDragSent: count('oldDragSent'), falsePause: count('falsePause'), wrongDirection: count('wrongDirection'), rows,

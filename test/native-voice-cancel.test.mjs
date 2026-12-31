@@ -450,6 +450,83 @@ test('unclear joined audio preserves manual direction confirmation after early r
   assert.deepEqual(f.cancels, [41])
 })
 
+test('drag review rejects recognized directions until a scoped human choice and then captures a fresh frame', { timeout: 3000 }, async t => {
+  const f = await dragging(t, { voiceDragConfirm: true })
+  assert.ok(f.candidate())
+  f.cancellation.resolve({ ok: true, released: true })
+  f.continueAct.resolve()
+  f.oldModelTail.resolve()
+  await nextTick()
+
+  const target = f.engine.captureVoiceTarget()
+  const hold = f.engine.beginVoiceInputHold(target, 3000, true)
+  assert.ok(hold?.beginRecognition())
+  const recognized = await f.engine.handleVoiceText('改到下边', { target, voiceHold: hold })
+  hold.finish()
+  assert.equal(recognized.intent, 'confirm_direction')
+  const paused = await f.run.promise
+  assert.equal(paused.status, 'paused_takeover')
+  assert.equal(paused.voiceDragReview, true)
+  assert.ok(paused.voiceDirectionScope)
+  assert.equal(f.actions.length, 1)
+  assert.equal(f.frames.length, 1)
+
+  assert.equal((await f.engine.resume('改到左边')).error, 'drag_confirmation_required')
+  assert.equal(f.engine.getSnapshot().status, 'paused_takeover')
+  assert.equal((await f.engine.resume('', { silent: true })).error, 'drag_confirmation_required')
+  assert.equal((await f.engine.resume('改到上边', { directionScope: paused.voiceDirectionScope, voice: true })).error,
+    'drag_confirmation_required')
+  assert.equal(f.actions.length, 1)
+
+  const stream = f.engine.streamImpl
+  let confirmationPrompt = ''
+  f.engine.streamImpl = async request => {
+    confirmationPrompt = request.turns[0].text
+    return stream(request)
+  }
+  const { post, dispose } = voiceServer(f.engine)
+  t.after(dispose)
+  const response = await post('/skydive/voice/confirm-direction', Buffer.from(JSON.stringify({
+    scope: paused.voiceDirectionScope, direction: '上',
+  })))
+  assert.equal(response.status, 200)
+  expectCorrected(await f.engine._runPromise, f)
+  assert.match(confirmationPrompt, /HUMAN_TAKEOVER_NACK:.*改到上边/)
+  assert.doesNotMatch(confirmationPrompt, /改到下边/)
+  assert.match(confirmationPrompt, /DRAG_INTERRUPTED:/)
+})
+
+test('candidate expiry and release failure keep drag review paused until release is retried', { timeout: 3000 }, async t => {
+  const f = await dragging(t, { voiceDragConfirm: true })
+  assert.ok(f.candidate())
+  f.cancellation.resolve({ ok: true, released: false })
+  f.continueAct.resolve()
+  f.oldModelTail.resolve()
+  const paused = await f.run.promise
+  assert.equal(paused.status, 'paused_takeover')
+  assert.equal(paused.voiceDragReview, true)
+  assert.equal(paused.voiceDirectionScope, '')
+  assert.match(paused.inputReleaseWarning, /无法确认/)
+  assert.equal(f.actions.length, 1)
+  assert.equal(f.frames.length, 1)
+
+  const { post, dispose } = voiceServer(f.engine)
+  t.after(dispose)
+  const retry = await post('/skydive/resume', Buffer.from('{}'))
+  assert.equal(retry.status, 200)
+  assert.equal(retry.body.reviewRequired, true)
+  assert.equal(retry.body.snapshot.status, 'paused_takeover')
+  assert.equal(retry.body.snapshot.inputReleaseWarning, '')
+  assert.ok(retry.body.snapshot.voiceDirectionScope)
+  assert.equal(f.actions.length, 1)
+  assert.equal(f.frames.length, 1)
+  const confirmed = await post('/skydive/voice/confirm-direction', Buffer.from(JSON.stringify({
+    scope: retry.body.snapshot.voiceDirectionScope, direction: '上',
+  })))
+  assert.equal(confirmed.status, 200)
+  expectCorrected(await f.engine._runPromise, f)
+})
+
 for (const lateAck of [false, true]) {
   test(`strong voice during a drag stops old input before onset, lateAck=${lateAck}`, { timeout: 3000 }, async t => {
     const f = await dragging(t)

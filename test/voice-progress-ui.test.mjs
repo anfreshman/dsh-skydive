@@ -23,7 +23,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
   const speech = Promise.withResolvers(), recognizing = Promise.withResolvers()
   const http = voiceServer(engine, () => { recognizing.resolve(); return speech.promise })
   const listeners = [], requests = [], buttons = new Map(), directionButtons = new Map(), confirmations = []
-  const changes = []
+  const changes = [], resumeCalls = []
   const audio = { connect() {}, disconnect() {} }
   const host = {
     get firstChild() { return !!this.innerHTML },
@@ -32,7 +32,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
       return { style: {}, addEventListener: (event, fn) => buttons.set(selector + event, fn) }
     },
   }
-  let spec, dispose, deadline, pressDeadline
+  let spec, dispose, deadline, pressDeadline, resumeReply
   const sandbox = {
     setTimeout(fn, ms) {
       if (ms === 4000) return pressDeadline = fn
@@ -78,6 +78,10 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
         confirmations.push({ method: options.method, ...JSON.parse(options.body) })
       }
       requests.push(path)
+      if (path === '/skydive/resume' && resumeReply) {
+        resumeCalls.push({ method: options.method, body: JSON.parse(options.body) })
+        return { ok: true, json: async () => resumeReply }
+      }
       if (offline && path.includes('/onset')) throw new Error('offline')
       if (path.includes('/onset')) return { ok: true, json: async () => ({ ok: true, held: false }) } // Delivered manually.
       // Continuous synthetic PCM does not generate a join marker by itself.
@@ -88,15 +92,17 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
   }
   vm.runInNewContext(source, sandbox)
   const states = [], cleanup = []
-  let first = true, idx = 0, flush, advanced, preview, press, dragBrake
+  let first = true, idx = 0, flush, advanced, preview, press, dragBrake, dragConfirm, retryRelease
   const react = {
     createElement(tag, props, ...children) {
       if (tag === 'button' && children[0] === '说完了') flush = props.onClick
       if (tag === 'button' && children[0] === '先停再说') press = props.onClick
+      if (tag === 'button' && children[0] === '重试释放输入') retryRelease = props.onClick
       if (tag === 'button' && children[0] === '高级参数/外部端点 ▼') advanced = props.onClick
       if (tag === 'input' && props?.type === 'checkbox') return props
       if (tag === 'label' && children[1]?.startsWith?.('提前一帧等待插话')) preview = children[0]
       if (tag === 'label' && children[1]?.startsWith?.('听到强音就松开拖拽')) dragBrake = { input: children[0], title: props.title }
+      if (tag === 'label' && children[1]?.startsWith?.('拖拽被语音打断后手动核对方向')) dragConfirm = { input: children[0], title: props.title }
       if (tag === 'button' && props?.['aria-label']?.startsWith?.('改到')) {
         directionButtons.set(props['aria-label'], props.onClick)
       }
@@ -115,8 +121,10 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
     idx = 0
     flush = undefined
     press = undefined
+    retryRelease = undefined
     preview = undefined
     dragBrake = undefined
+    dragConfirm = undefined
     directionButtons.clear()
     const output = ui.SkydiveConsoleSection()
     first = false
@@ -151,6 +159,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
   return { ...f, speech, recognizing: recognizing.promise, post: http.post, publish, frame,
     changes, advanced: () => advanced(), preview: () => { render(); return preview },
     dragBrake: () => { render(); return dragBrake },
+    dragConfirm: () => { render(); return dragConfirm },
     expire: () => deadline?.(),
     expirePress: () => pressDeadline?.(),
     speak, mic: () => buttons.get('#sd-pet-micclick')(),
@@ -161,6 +170,11 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
     displays: () => [host.innerHTML, render(), Object.values(engine._buildDesktopPetPayload()).join(' ')],
     flush: surface => surface === 'pet' ? buttons.get('#sd-pet-flushclick') : flush,
     host, requests, onset, confirmations,
+    resumeCalls, setResumeReply(value) { resumeReply = value },
+    retryRelease(surface) {
+      if (surface === 'console') { render(); return retryRelease }
+      if (host.querySelector('#sd-pet-retry-release')) return buttons.get('#sd-pet-retry-releaseclick')
+    },
     direction(surface, direction) {
       if (surface === 'console') return directionButtons.get('改到' + direction + '边并继续')
       const selector = '#sd-pet-direction-' + ['左', '右', '上', '下'].indexOf(direction)
@@ -288,6 +302,26 @@ test('Windows drag brake requires takeover and every early speech guard, warns a
   assert.equal(f.dragBrake().input.checked, true)
 })
 
+test('Windows drag confirmation setting requires a protected voice direction path and saves only its flag', async t => {
+  const f = await setup(t, { silent: true })
+  f.advanced()
+  const config = { nativeTakeover: true, voiceMicroTurn: true, voiceInputHold: true, voiceOnsetHold: true, voiceFastDirection: true }
+  for (const key of Object.keys(config)) {
+    f.engine.updateConfig({ ...config, [key]: false })
+    f.publish(f.engine.getSnapshot())
+    assert.equal(f.dragConfirm(), undefined, key)
+  }
+  f.engine.updateConfig(config)
+  f.publish(f.engine.getSnapshot())
+  const { input, title } = f.dragConfirm()
+  assert.equal(input.checked, false)
+  assert.match(title, /仅限 Windows.*提前松开.*不猜测识别出的方向.*查看画面并手动选择.*途中放下/)
+  await input.onChange({ target: { checked: true } })
+  await tick()
+  assert.deepEqual(f.changes, [{ voiceDragConfirm: true }])
+  assert.equal(f.dragConfirm().input.checked, true)
+})
+
 for (const nativePet of [false, true]) {
   for (const offline of [false, true]) {
     test('missing pause snapshot warns until confirmed, native=' + nativePet + ', lost=' + offline, async t => {
@@ -386,6 +420,62 @@ test('pause shows the failure and release warning even over an older reply', { t
   f.publish({ ...engine.getSnapshot(), summary: '<模拟窗口>' })
   assert.match(f.host.innerHTML, /&lt;模拟窗口&gt;/)
 })
+
+for (const surface of ['pet', 'console']) {
+  test(surface + ' requires a released drag and a fresh direction even after another takeover', async t => {
+    const f = await setup(t, { silent: true })
+    const paused = {
+      ...f.engine.getSnapshot(), status: 'paused_takeover', preemptReason: 'voice_barge_in',
+      voiceDragReview: true, voiceDirectionScope: '',
+    }
+    const review = () => {
+      const [pet, consoleText] = f.displays()
+      assert.doesNotMatch(pet, /id="sd-pet-(resume|input|type-toggle|send)"/)
+      assert.match(pet, /id="sd-pet-stop"/)
+      assert.doesNotMatch(consoleText, /从当前画面继续/)
+      assert.match(consoleText, /终止任务/)
+      return surface === 'pet' ? pet : consoleText
+    }
+    f.publish(paused)
+    assert.match(review(), /方向选项尚未就绪/)
+    assert.equal(f.direction(surface, '上'), undefined)
+    assert.equal(f.retryRelease(surface), undefined)
+    const ready = { ...paused, voiceDirectionScope: 'fresh-drag-review' }
+    f.publish({ ...ready, inputReleaseWarning: true })
+    assert.match(review(), /重试释放输入/)
+    assert.equal(f.direction(surface, '上'), undefined)
+    f.setResumeReply({ ok: false, error: 'input_release_failed' })
+    await f.retryRelease(surface)()
+    assert.match(review(), /重试释放输入/)
+    assert.equal(f.direction(surface, '上'), undefined)
+    f.setResumeReply({ ok: true, reviewRequired: true, snapshot: ready })
+    await f.retryRelease(surface)()
+    assert.deepEqual(f.resumeCalls, Array(2).fill({ method: 'POST', body: {} }))
+    assert.match(review(), /选择实际要去的方向/)
+    assert.equal(f.retryRelease(surface), undefined)
+    assert.deepEqual(f.confirmations, [])
+    for (const d of ['左', '右', '上', '下']) assert.equal(typeof f.direction(surface, d), 'function')
+  })
+
+  test(surface + ' asks for a fresh manual direction after a drag brake without preselecting', async t => {
+    const f = await setup(t, { silent: true })
+    const paused = {
+      ...f.engine.getSnapshot(), status: 'paused_takeover', preemptReason: 'voice_input_failed',
+      voiceDragReview: true, voiceDirectionScope: 'drag-review-scope',
+    }
+    f.publish(paused)
+    const visible = f.displays().slice(0, 2)
+    for (const value of visible) {
+      assert.match(value, /拖拽物件可能已在途中放下/)
+      assert.match(value, /选择实际要去的方向/)
+      assert.match(value, /上边/)
+    }
+    const selectUp = f.direction(surface, '上')
+    assert.equal(typeof selectUp, 'function')
+    await selectUp()
+    assert.deepEqual(f.confirmations, [{ method: 'POST', scope: 'drag-review-scope', direction: '上' }])
+  })
+}
 
 for (const surface of ['pet', 'console']) {
   test(surface + ' confirms a direction only for an eligible voice pause', { timeout: 4000 }, async t => {
