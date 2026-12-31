@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fixture } from '../bench/voice-micro-turn.mjs'
+import { postVoice } from '../bench/voice-upload-fixture.mjs'
+
+const options = { timeout: 3000 }
+function setup(t, opts = {}) {
+  const f = fixture({ enabled: true, ...opts })
+  const { engine } = f
+  t.after(async () => {
+    f.tail.resolve('')
+    await engine.dispose()
+  })
+  assert.equal(engine.getConfig().voiceInputHold, false)
+  assert.equal(engine.updateConfig({ voiceInputHold: 'true' }).voiceInputHold, false)
+  engine.updateConfig({ voiceInputHold: true, voiceFastStop: true, voiceFastDirection: true })
+  return f
+}
+
+async function pending(engine, bytes) {
+  const started = Promise.withResolvers()
+  const text = Promise.withResolvers()
+  const reply = postVoice(engine, (_, signal) => {
+    started.resolve(signal)
+    return text.promise // Intentionally ignores cancellation.
+  }, bytes)
+  const signal = await started.promise
+  return { signal, reply, resolve: text.resolve, reject: text.reject }
+}
+
+for (const legacy of ['disabled', 'no micro-turn', 'invalid PCM']) {
+  test('voice hold skips ' + legacy, options, async t => {
+    const f = setup(t, { enabled: legacy !== 'no micro-turn' })
+    if (legacy === 'disabled') f.engine.updateConfig({ voiceInputHold: false })
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const upload = await pending(f.engine, legacy === 'invalid PCM' ? Buffer.alloc(128) : undefined)
+    assert.equal(f.engine.getSnapshot().voiceInputPending, false)
+    f.tail.resolve('k left\ndone original\n')
+    await run.promise
+    upload.resolve('改到上边')
+    assert.equal((await upload.reply).body.intent, 'stale_voice')
+    assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+  })
+}
+
+test('a valid WAV blocks old output through both ASR and semantic interpretation', options, async t => {
+  const f = setup(t, { maxSteps: 1 })
+  const classified = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  f.engine.voiceInterpretImpl = () => { entered.resolve(); return classified.promise }
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const upload = await pending(f.engine)
+  assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+  assert.equal(f.calls[0].signal.aborted, true)
+  f.tail.resolve('k left\ndone original\n')
+  await f.tailFinished
+  upload.resolve('换一下方向，选上方')
+  await entered.promise
+  await delay(50)
+  assert.equal(f.captures(), 1)
+  assert.deepEqual(f.actions, [])
+  classified.resolve(JSON.stringify({ intent: 'steer', steer: '改到上边' }))
+  const { body } = await upload.reply
+  assert.equal(body.intent, 'steer')
+  assert.equal(body.snapshot.voiceInputPending, false)
+  assert.equal((await run.promise).status, 'completed')
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['up', 2]])
+  assert.deepEqual(f.calls.map(c => c.turns[0].step), [1, 1])
+})
+
+for (const [first, second, expected] of [
+  ['改到左边', '改到上边', 'up'],
+  ['改到上边', '', 'up'],
+  ['停止任务', '改到上边', null],
+]) {
+  test('out-of-order recognition preserves intent and stop priority ' + first + '/' + second, options, async t => {
+    const f = setup(t)
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const a = await pending(f.engine)
+    const b = await pending(f.engine)
+    b.resolve(second)
+    assert.equal((await b.reply).body.snapshot.voiceInputPending, true)
+    f.tail.resolve('k left\ndone stale\n')
+    await delay(40)
+    assert.equal(f.captures(), 1)
+    assert.deepEqual(f.actions, [])
+    a.resolve(first)
+    const answer = await a.reply
+    assert.equal(answer.body.intent, !expected ? 'stop' : second ? 'stale_voice' : 'steer')
+    assert.equal((await run.promise).status, expected ? 'completed' : 'stopped')
+    assert.deepEqual(f.actions.map(a => a.combo), expected ? [expected] : [])
+  })
+}
+
+for (const [firstText, secondText, expected] of [
+  ['停止操作', '更换任务', 'stop'],
+  ['更换任务', '改到上边', 'steer'],
+  ['更换任务', '新的目标', 'retarget'],
+]) {
+  test('retarget honors overlapping WAVs ' + firstText + '/' + secondText, options, async t => {
+    const f = setup(t)
+    f.engine.native.releaseInputs = async () => ({ ok: true })
+    f.engine.voiceInterpretImpl = ({ prompt }) => JSON.stringify({
+      intent: 'retarget', newGoal: prompt.split('USER_SPOKE: ').at(-1),
+    })
+    f.engine.planLlmImpl = async () => '[]'
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const first = await pending(f.engine)
+    const second = await pending(f.engine)
+    if (expected === 'stop') second.resolve(secondText)
+    else first.resolve(firstText)
+    await delay(35)
+    assert.equal(f.engine.state.status, 'running')
+    assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+    assert.deepEqual(f.actions, [])
+    first.resolve(firstText)
+    second.resolve(secondText)
+    const [a, b] = await Promise.all([first.reply, second.reply])
+    assert.equal(a.body.intent, expected === 'stop' ? 'stop' : 'stale_voice')
+    assert.equal(b.body.intent, expected === 'stop' ? 'stale_voice' : expected)
+    await run.promise
+    await f.engine._runPromise
+    assert.deepEqual(f.actions.map(a => a.combo), expected === 'stop' ? [] : [expected === 'steer' ? 'up' : 'right'])
+    if (expected === 'retarget') assert.equal(f.engine.state.goal, secondText)
+  })
+}
+
+for (const newerFirst of [true, false]) {
+  test('retarget retires the previous goal correction, newer first=' + newerFirst, options, async t => {
+    const f = setup(t)
+    f.engine.native.releaseInputs = async () => ({ ok: true })
+    const classified = Promise.withResolvers()
+    f.engine.voiceInterpretImpl = () => {
+      classified.resolve()
+      return JSON.stringify({ intent: 'retarget', newGoal: '选择右边' })
+    }
+    f.engine.planLlmImpl = async () => '[]'
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const first = await pending(f.engine)
+    const second = await pending(f.engine)
+    if (newerFirst) {
+      second.resolve('更换任务')
+      await classified.promise
+      await delay(0)
+    }
+    first.resolve('改到上边')
+    const a = await first.reply
+    second.resolve('更换任务')
+    assert.equal((await second.reply).body.intent, 'retarget')
+    await run.promise
+    await f.engine._runPromise
+    assert.doesNotMatch(f.calls.at(-1).turns[0].text, /LIVE_USER_VOICE.*改到上边/)
+    assert.deepEqual(f.actions.map(a => a.combo), ['right'])
+    assert.equal(a.body.intent, newerFirst ? 'stale_voice' : 'steer')
+    assert.ok(!f.engine.state.voiceCorrection)
+  })
+}
+
+for (const change of ['retarget', 'ASR failure']) {
+  test('resume cannot certify an unobserved final step after ' + change, options, async t => {
+    const f = setup(t, { maxSteps: 1 })
+    f.engine.native.releaseInputs = async () => ({ ok: true })
+    f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'retarget', newGoal: '选择右边' })
+    f.engine.planLlmImpl = async () => '[]'
+    const sent = Promise.withResolvers()
+    const act = f.engine.native.act
+    f.engine.native.act = async args => {
+      const result = await act(args)
+      sent.resolve(await pending(f.engine))
+      return result
+    }
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    f.tail.resolve('k left\nk enter\ndone stale\n')
+    const upload = await sent.promise
+    if (change === 'retarget') upload.resolve('更换任务')
+    else upload.reject(new Error('ASR offline'))
+    const response = await upload.reply
+    await run.promise
+    if (change === 'ASR failure') await f.engine.resume()
+    else assert.equal(response.body.intent, 'retarget')
+    const result = await f.engine._runPromise
+    assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+    assert.equal(result.status, 'failed')
+    assert.match(result.summary, /尚未确认/)
+  })
+}
+
+test('repeated capture invalidation never leaves a barrier on resume', options, async t => {
+  const f = setup(t)
+  const capture = f.engine.native.capture
+  let stuck
+  f.engine.native.capture = async args => {
+    const frame = await capture(args)
+    if (frame.frameGen < 3) await postVoice(f.engine, async () => '')
+    if (frame.frameGen === 3) stuck = await pending(f.engine)
+    return frame
+  }
+  const run = await f.engine.start('选择左边')
+  assert.equal((await run.promise).preemptReason, 'voice_capture_unstable')
+  assert.equal(stuck.signal.aborted, true)
+  assert.equal((await stuck.reply).body.intent, 'stale_voice')
+  const resumed = await f.engine.resume()
+  await f.ready
+  f.tail.resolve('k left\ndone resumed\n')
+  assert.equal((await resumed.promise).status, 'completed')
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['left', 4]])
+})
+
+test('exhausting the last step after ignored audio cannot certify a dropped queue', options, async t => {
+  const f = setup(t, { maxSteps: 1 })
+  const act = f.engine.native.act
+  f.engine.native.act = async args => {
+    const out = await act(args)
+    await postVoice(f.engine, async () => '')
+    return out
+  }
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  f.tail.resolve('k left\nk enter\ndone stale\n')
+  const result = await run.promise
+  assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+  assert.equal(result.status, 'failed')
+  assert.match(result.summary, /尚未确认/)
+})
+
+test('a self echo never becomes fresh guidance', options, async t => {
+  const f = setup(t)
+  const run = await f.engine.start('选择右边')
+  await f.ready
+  f.engine.recordSpokenReply('改到上边')
+  const echo = await postVoice(f.engine, () => '改到上边')
+  assert.equal(echo.body.intent, 'self_echo')
+  await run.promise
+  assert.doesNotMatch(f.calls[1].turns[0].text, /LIVE_USER_VOICE/)
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['right', 2]])
+})
+
+for (const scenario of ['error', 'timeout', 'classifier timeout', 'classifier failure', 'mode change', 'takeover', 'stop']) {
+  test('input hold retires on ' + scenario, options, async t => {
+    const f = setup(t)
+    if (scenario.endsWith('timeout')) {
+      const begin = f.engine.beginVoiceInputHold.bind(f.engine)
+      f.engine.beginVoiceInputHold = target => begin(target, 50)
+    }
+    const run = await f.engine.start('选择右边')
+    await f.ready
+    const upload = await pending(f.engine)
+    f.tail.resolve('k left\ndone stale\n')
+    if (scenario === 'error') upload.reject(new Error('ASR offline'))
+    if (scenario === 'classifier timeout') {
+      const entered = Promise.withResolvers()
+      f.engine.voiceInterpretImpl = () => { entered.resolve(); return new Promise(() => {}) }
+      upload.resolve('选一下上面那个')
+      await entered.promise
+    }
+    if (scenario === 'classifier failure') {
+      f.engine.voiceInterpretImpl = () => 'malformed'
+      upload.resolve('换一下')
+    }
+    if (scenario === 'mode change') {
+      f.engine.updateConfig({ voiceInputHold: false })
+      upload.resolve('改到上边')
+    }
+    if (scenario === 'takeover') f.engine.native.emit('preempt', { reason: 'physical_keyboard_takeover' })
+    if (scenario === 'stop') await f.engine.stop()
+    const { body, status } = await upload.reply
+    assert.equal(status, scenario === 'error' ? 500 : 200)
+    if (scenario === 'classifier failure') assert.equal(body.intent, 'unresolved')
+    const result = await run.promise
+    assert.equal(result.voiceInputPending, false)
+    assert.equal(result.status, scenario === 'stop' ? 'stopped' : 'paused_takeover')
+    if (scenario !== 'stop') assert.equal(result.preemptReason, scenario === 'takeover' ? 'physical_keyboard_takeover' : 'voice_input_failed')
+    assert.deepEqual(f.actions, [])
+    assert.equal(upload.signal.aborted, true)
+    if (scenario === 'takeover' || scenario.endsWith('timeout')) {
+      const resumed = await f.engine.resume()
+      upload.resolve('停止任务')
+      assert.equal((await resumed.promise).status, 'completed')
+      assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['right', 2]])
+    }
+  })
+}
+
+test('a WAV arriving inside capture invalidates that capture even for silence', options, async t => {
+  const f = setup(t)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const capture = f.engine.native.capture
+  f.engine.native.capture = async args => {
+    const frame = await capture(args)
+    if (frame.frameGen === 1) { entered.resolve(); await release.promise }
+    return frame
+  }
+  const run = await f.engine.start('选择左边')
+  await entered.promise
+  const upload = await pending(f.engine)
+  release.resolve()
+  await delay(20)
+  assert.equal(f.calls.length, 0)
+  upload.resolve('')
+  await upload.reply
+  await f.ready
+  f.tail.resolve('k left\ndone original\n')
+  await run.promise
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['left', 2]])
+})
+
+test('a dispatched key drains once, queued keys are dropped', options, async t => {
+  const f = setup(t)
+  const started = Promise.withResolvers()
+  const ack = Promise.withResolvers()
+  const act = f.engine.native.act
+  f.engine.native.act = async args => {
+    const out = await act(args)
+    if (args.combo === 'left') { started.resolve(); await ack.promise }
+    return out
+  }
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  f.tail.resolve('k left\nk enter\ndone stale\n')
+  await started.promise
+  const upload = await pending(f.engine)
+  upload.resolve('改到上边')
+  await upload.reply
+  assert.equal(f.captures(), 1)
+  ack.resolve()
+  assert.equal((await run.promise).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['left', 'up'])
+})
+
+for (const approval of [true, false]) {
+  test('audio during guard release for ' + (approval ? 'approval' : 'completion'), options, async t => {
+    const f = setup(t)
+    const started = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    f.engine.native.disarmGuard = async () => { started.resolve(); await release.promise; return { ok: true } }
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    f.tail.resolve(approval ? 'confirm Delete everything\nk left\n' : 'done stale\n')
+    await started.promise
+    const upload = await pending(f.engine)
+    release.resolve()
+    await delay(20)
+    assert.equal(f.engine.state.status, 'running')
+    assert.equal(f.engine.state.pendingApproval, null)
+    upload.resolve('改到上边')
+    assert.equal((await upload.reply).body.intent, 'steer')
+    const result = await run.promise
+    if (!approval) {
+      assert.equal(result.status, 'paused_takeover')
+      assert.equal(result.preemptReason, 'voice_during_disarm')
+      assert.deepEqual(f.actions, [])
+      await (await f.engine.resume()).promise
+    }
+    assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+  })
+}

@@ -1,7 +1,7 @@
 /**
  * Two isolated Chrome tabs, real browser focus/input/JPEG, modeled OS window
  * enumeration, activation delay and screen diff, scripted model. No native input.
- * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn|--voice-direction] [chrome-or-edge-executable]
+ * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn|--voice-direction|--voice-input-hold] [chrome-or-edge-executable]
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -12,12 +12,15 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { SkydiveEngine } from '../lib/engine.js'
+import { postVoice } from './voice-upload-fixture.mjs'
 
 const takeover = process.argv.includes('--takeover')
 const waitTakeover = process.argv.includes('--wait-takeover')
 const voiceMicro = process.argv.includes('--voice-micro-turn')
 const directionRace = process.argv.includes('--voice-direction')
-assert.ok([takeover, waitTakeover, voiceMicro, directionRace].filter(Boolean).length <= 1, 'Choose a single experiment')
+const inputRace = process.argv.includes('--voice-input-hold')
+const voiceRace = directionRace || inputRace
+assert.ok([takeover, waitTakeover, voiceMicro, directionRace, inputRace].filter(Boolean).length <= 1, 'Choose a single experiment')
 const browser = [process.argv.slice(2).find(arg => !arg.startsWith('--')),
   join(process.env.ProgramFiles || 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
@@ -466,7 +469,8 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     }
     engine = new SkydiveEngine({}, {
       native: desktop, platform: 'win32',
-      config: { mode: 'external', voiceMicroTurn: directionRace || enabled, voiceFastDirection: directionRace && enabled,
+      config: { mode: 'external', voiceMicroTurn: voiceRace || enabled, voiceFastDirection: inputRace || (directionRace && enabled),
+        voiceInputHold: inputRace && enabled,
         maxActionsPerStep: 4, maxSteps: 4, showOverlayHud: false, prewarmOnLoad: false,
         verifyBeforeDone: false, postActionSettleMs: 20, maxSettleWaitMs: 100, clickToTypeSettleMs: 0 },
       async voiceInterpretImpl() {
@@ -510,10 +514,15 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     }
     await desktop.evaluate(destination, "document.getElementById('code').style.top = '280px'")
     marks.start = performance.now()
-    if (directionRace) tailTimer = setTimeout(() => oldTail.resolve(), modelTailDelayMs)
-    const voice = await engine.handleVoiceText('改到右边')
-    if (directionRace) {
-      assert.equal(semanticCalls, enabled ? 0 : 1)
+    if (voiceRace) tailTimer = setTimeout(() => oldTail.resolve(), modelTailDelayMs)
+    const voice = inputRace ? (await postVoice(engine, async () => {
+      marks.asrStart = performance.now()
+      await sleep(220)
+      marks.asrEnd = performance.now()
+      return '改到右边'
+    })).body : await engine.handleVoiceText('改到右边')
+    if (voiceRace) {
+      assert.equal(semanticCalls, inputRace || enabled ? 0 : 1)
       if (enabled) {
         assert.equal(voice.routeMode, 'exact_voice_direction')
         assert.equal(oldSignal.aborted, true)
@@ -525,7 +534,7 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       assert.equal(desktop.captures, 1)
       assert.deepEqual(desktop.dispatches.map(d => d.action), ['move', 'click'])
       acknowledge.resolve()
-    } else if (!directionRace) {
+    } else if (!voiceRace) {
       assert.equal(oldSignal.aborted, enabled)
       tailTimer = setTimeout(() => oldTail.resolve(), modelTailDelayMs)
     }
@@ -541,8 +550,9 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       { kind: 'click', id, focus: id },
       { kind: 'input', id, focus: id, value: 'cedar' },
     ]
-    if (directionRace) {
+    if (voiceRace) {
       const elapsed = time => time == null ? null : +(time - marks.start).toFixed(1)
+      if (inputRace && enabled) assert.ok(marks.freshReply >= marks.asrEnd)
       assert.equal(a.focused, false)
       assert.deepEqual(sourceEvents, [])
       assert.deepEqual(a.inputEvents, [])
@@ -572,11 +582,13 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       }
       assert.ok(desktop.dispatches.every(d => d.target === 'destination'))
       return {
-        trial, enabled, modelTailDelayMs, semanticDelayMs: 240, semanticCalls, status: result.status,
+        trial, enabled, modelTailDelayMs, semanticDelayMs: inputRace ? 0 : 240, semanticCalls, status: result.status,
+        ...(inputRace && { asrStartMs: elapsed(marks.asrStart), asrEndMs: elapsed(marks.asrEnd) }),
         voiceIntent: voice.intent, routeMode: voice.routeMode, staleWrites, correctedWrites,
         correctionToWriteMs: elapsed(marks.corrected), oldReplyMs: elapsed(marks.oldReply),
         frames, dispatches: desktop.dispatches, values: b.values, interactions: events,
-        isolation: 'headless Chrome real JPEG/focus/input, scripted transcript, semantic delay and model',
+        isolation: inputRace ? 'headless Chrome real JPEG/focus/input, PCM16 upload, scripted 220ms ASR and model'
+          : 'headless Chrome real JPEG/focus/input, scripted transcript, semantic delay and model',
       }
     }
     const expected = enabled ? [] : [{ id: 'note', value: 'cedar' }]
@@ -639,7 +651,7 @@ try {
   connection = await connect()
   const rows = []
   for (let trial = 1; trial <= 3; trial++) {
-    if (directionRace) {
+    if (voiceRace) {
       for (const delayMs of [50, 400]) {
         for (const enabled of trial % 2 ? [false, true] : [true, false]) {
           rows.push(await checkVoiceMicro(connection.request, enabled, trial, delayMs))
@@ -675,7 +687,7 @@ try {
     }
   }
   console.log(JSON.stringify(rows, null, 2))
-  if (!takeover && !waitTakeover && !voiceMicro && !directionRace) {
+  if (!takeover && !waitTakeover && !voiceMicro && !voiceRace) {
     assert.ok(rows.every(row => row.status === 'completed' && row.independentSuccess && row.switches === 1))
     assert.ok(rows.every(row => !row.focus.source && row.focus.destination && row.focus.destinationControl === 'code'))
     assert.ok(rows.every(row => row.wrongWrites === (row.mode === 'fixed8' ? 1 : 0)))
