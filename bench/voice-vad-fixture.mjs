@@ -8,7 +8,7 @@ const voiceSource = client.slice(client.indexOf('function encodePcm16Wav('), cli
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
 // Simulated 20 ms frames use the real client VAD, pre-roll and encoder.
-export async function endpoint(pcm, snapshot, onStart, paced = false, { onSync, flushAfterMs } = {}) {
+export async function endpoint(pcm, snapshot, onStart, paced = false, { onSync, onCandidate, flushAfterMs, expectUploads = 1 } = {}) {
   const uploads = []
   const node = { connect() {}, disconnect() {} }
   const sandbox = {
@@ -21,6 +21,7 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, { onSync, 
       close() {}
     } },
     async fetch(path, options) {
+      if (path.includes('/voice/candidate?')) await onCandidate?.(path)
       if (path.includes('/voice/onset?')) {
         const { status, body } = await onStart(path)
         return { ok: status === 200, json: async () => body }
@@ -44,9 +45,9 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, { onSync, 
       assert.equal(voice.flushNow(), true)
       assert.equal(voice.getState().listening, true)
     }
-    if (paced && uploads.length) break
+    if (paced && expectUploads > 0 && uploads.length >= expectUploads) break
   }
   voice.stop()
-  assert.equal(uploads.length, 1, 'Expected a single client VAD segment')
+  assert.equal(uploads.length, expectUploads, 'Unexpected client VAD segment count')
   return uploads[0]
 }

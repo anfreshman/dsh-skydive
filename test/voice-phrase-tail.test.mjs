@@ -15,16 +15,18 @@ const encoder = fragment('function encodePcm16Wav(', 'function downsampleTo16k('
 const controller = fragment('const voiceController = (() => {', 'const STATUS_META =')
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
-async function fixture(enabled, scope = '', respond) {
+async function fixture(enabled, scope = '', respond, { early, prime = true } = {}) {
+  let now = 1700000000000
   const calls = []
-  const timers = new Set()
+  const timers = new Map()
   const node = { connect() {}, disconnect() {} }
   const stream = { getTracks: () => [] }
   const sandbox = {
     API: '/skydive',
+    Date: class extends Date { static now() { return now } },
     setTimeout(fn, ms) {
-      assert.equal(ms, 80)
-      timers.add(fn)
+      assert.ok(ms === 80 || ms === 240)
+      timers.set(fn, ms)
       return fn
     },
     clearTimeout(fn) { timers.delete(fn) },
@@ -44,6 +46,7 @@ async function fixture(enabled, scope = '', respond) {
         method: options.method, path: url.pathname, phase: url.searchParams.get('phase'),
         turn: url.searchParams.get('turn'), body: options.body,
         scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
+        at: url.searchParams.get('at'),
       })
       if (url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) {
         return respond ? respond(calls.length) : acknowledgement(true)
@@ -52,19 +55,28 @@ async function fixture(enabled, scope = '', respond) {
     },
   }
   const voice = vm.runInNewContext([encoder, controller, 'voiceController'].join('\n'), sandbox)
-  voice.setVoiceSnapshot({ config: { voiceTurnPrefetch: enabled }, voiceOnsetScope: scope })
+  voice.setVoiceSnapshot({ config: { voiceTurnPrefetch: enabled, voiceEarlyGuard: early }, voiceOnsetScope: scope })
   assert.equal((await voice.start()).ok, true)
   const silence = new Int16Array(320)
   // Let the filter settle before the first silent frame so the count is exact.
   const tone = Int16Array.from(silence, (_, i) => i < 240 ? 6000 * Math.sin(i * Math.PI / 16) : 0)
-  const feed = (frame, n) => { for (let i = 0; i < n; i++) sandbox.feed(frame) }
+  const quietTone = tone.map(sample => sample / 5)
+  const feed = (frame, n) => {
+    for (let i = 0; i < n; i++) {
+      now += 20
+      sandbox.feed(frame)
+    }
+  }
   const pause = n => feed(silence, n)
-  const speak = n => feed(tone, n)
+  const speak = (n, quiet = false) => feed(quiet ? quietTone : tone, n)
   pause(24)
-  speak(12)
-  assert.equal(voice.getState().speaking, true)
-  const expire = () => {
-    for (const fn of [...timers]) {
+  if (prime) {
+    speak(12)
+    assert.equal(voice.getState().speaking, true)
+  }
+  const expire = (delay = 80) => {
+    for (const [fn, ms] of [...timers]) {
+      if (ms !== delay) continue
       timers.delete(fn)
       fn()
     }
@@ -100,6 +112,90 @@ function utterance(call, turn, frameCount) {
 
 // 15 pre-roll frames include onset and the remaining five follow it.
 const phraseFrames = 20
+
+test('two strong frames send metadata only, preserving seven-frame onset and WAV length', async () => {
+  const { calls, speak, pause, voice } = await fixture(false, 'run+1', null, { early: true, prime: false })
+  speak(1)
+  assert.equal(calls.length, 0)
+  speak(1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].path, '/skydive/voice/candidate')
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(calls[0].scope, 'run+1')
+  assert.equal(calls[0].at, String(1700000000000 + 26 * 20))
+  assert.equal(calls[0].body, undefined)
+  assert.equal(calls[0].turn, null)
+  speak(4)
+  assert.equal(voice.getState().speaking, false)
+  assert.equal(calls.length, 1)
+  speak(1)
+  assert.equal(voice.getState().speaking, true)
+  assert.equal(calls[1].path, '/skydive/voice/onset')
+  speak(5)
+  pause(24)
+  assert.equal(calls.length, 3)
+  utterance(calls[2], calls[1].turn, phraseFrames + 24)
+})
+
+test('short noises cannot record or upload, and candidates cool down for 300 ms', async () => {
+  const { calls, speak, pause, voice } = await fixture(false, 'active', null, { early: true, prime: false })
+  speak(1)
+  pause(1)
+  speak(1)
+  assert.equal(calls.length, 0)
+  speak(1)
+  pause(2)
+  speak(2)
+  assert.equal(calls.length, 1)
+  pause(9)
+  speak(2)
+  pause(24)
+  assert.deepEqual(calls.map(c => c.path), ['/skydive/voice/candidate', '/skydive/voice/candidate'])
+  assert.equal(Number(calls[1].at) - Number(calls[0].at), 300)
+  assert.equal(voice.getState().speaking, false)
+  assert.equal(voice.flushNow(), false)
+})
+
+for (const [reason, scope, early, quiet] of [
+  ['default settings', 'active', undefined, false],
+  ['no active scope', '', true, false],
+  ['quiet speech', 'active', true, true],
+]) {
+  test('ordinary onset without a candidate for ' + reason, async () => {
+    const { calls, speak, voice } = await fixture(false, scope, null, { early, prime: false })
+    speak(6, quiet)
+    assert.equal(calls.length, 0)
+    speak(1, quiet)
+    assert.equal(voice.getState().speaking, true)
+    assert.deepEqual(calls.map(c => c.path), [scope ? '/skydive/voice/onset' : '/skydive/voice/warmup'])
+  })
+}
+
+test('a new run resets both candidate cooldown and partial evidence', async () => {
+  const { calls, speak, pause, voice } = await fixture(false, 'first', null, { early: true, prime: false })
+  speak(2)
+  pause(1)
+  speak(1)
+  voice.setVoiceSnapshot({ config: { voiceEarlyGuard: true }, voiceOnsetScope: 'second' })
+  speak(1)
+  assert.equal(calls.length, 1)
+  speak(1)
+  assert.deepEqual(calls.map(c => c.scope), ['first', 'second'])
+  assert.ok(calls.every(c => c.path.endsWith('/candidate')))
+})
+
+test('restarting the microphone discards a single strong frame from the old capture', async () => {
+  const { calls, speak, pause, voice } = await fixture(false, 'same', null, { early: true, prime: false })
+  speak(1)
+  voice.stop()
+  assert.equal((await voice.start()).ok, true)
+  pause(24)
+  speak(1)
+  assert.equal(calls.length, 0)
+  speak(1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].path, '/skydive/voice/candidate')
+})
 
 test('speech onset spans mid-sentence silence and retains original scope until upload', async () => {
   const { calls, pause, speak, voice } = await fixture(true, 'first_run')
@@ -192,6 +288,20 @@ for (const end of ['ack', 'stop', 'upload', 'scope change']) {
     await new Promise(resolve => setImmediate(resolve))
     expire()
     assert.equal(calls.filter(c => c.path.endsWith('/onset') && !c.cancel).length, 1)
+  })
+}
+
+for (const end of ['stop', 'upload', 'scope change']) {
+  test('unconfirmed recording warning expires on ' + end, async () => {
+    const { voice, expire } = await fixture(false, 'active', () => acknowledgement(false))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(voice.getState().unconfirmedScope, '')
+    expire(240)
+    assert.equal(voice.getState().unconfirmedScope, 'active')
+    if (end === 'stop') voice.stop()
+    if (end === 'upload') voice.flushNow()
+    if (end === 'scope change') voice.setVoiceSnapshot({ voiceOnsetScope: 'replacement' })
+    assert.equal(voice.getState().unconfirmedScope, '')
   })
 }
 

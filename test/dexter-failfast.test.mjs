@@ -24,10 +24,46 @@ function fixture(act, release = async () => ({ ok: true })) {
     },
     async releaseInputs() { calls.push('release'); return release() },
   }
-  return { calls, native, messages, run: (isCurrent) => client.runPointer({ native, signal: controller.signal, isCurrent }) }
+  return { calls, native, messages, run: (isCurrent, beforePointerInput) =>
+    client.runPointer({ native, signal: controller.signal, isCurrent, beforePointerInput }) }
 }
 
 const sequence = ['move', 'mouse_down:left', 'mouse_down:right', 'scroll', 'mouse_up:left', 'mouse_up:right']
+test('Dexter rechecks task ownership after waiting for speech before the first move', async () => {
+  const f = fixture(() => assert.fail('stale pointer input'))
+  const entered = Promise.withResolvers(), wait = Promise.withResolvers()
+  let current = true
+  const run = f.run(() => current, () => { entered.resolve(); return wait.promise })
+  await entered.promise
+  assert.deepEqual(f.calls, [])
+  current = false
+  wait.resolve()
+  assert.equal((await run).status, 'aborted')
+  assert.deepEqual(f.calls, [])
+})
+
+test('Dexter lets an existing drag move and release when no candidate arrives', async () => {
+  const f = fixture(() => ({ ok: true }))
+  f.messages[1].rows = [[.7, .7, 1, 0, 0], [.8, .8, 0, 0, 0]]
+  const checks = []
+  const result = await f.run(undefined, () => { checks.push(f.calls.length) })
+  assert.equal(result.ok, true)
+  assert.deepEqual(checks, [0, 1, 2])
+  assert.deepEqual(f.calls, ['move', 'mouse_down:left', 'move', 'mouse_up:left', 'end'])
+})
+
+for (const next of ['second button', 'scroll', 'drag move']) {
+  test('Dexter releases immediately instead of sending ' + next + ' during a candidate', { timeout: 1500 }, async () => {
+    const f = fixture(() => ({ ok: true }))
+    if (next === 'scroll') f.messages[1].rows = [[.7, .7, 1, 0, 1]]
+    if (next === 'drag move') f.messages[1].rows = [[.7, .7, 1, 0, 0], [.8, .8, 1, 0, 0], [.9, .9, 0, 0, 0]]
+    const result = await f.run(undefined, () => f.calls.length === 2 ? new Promise(() => {}) : null)
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 'aborted')
+    assert.deepEqual(f.calls, ['move', 'mouse_down:left', 'release', 'end'])
+  })
+}
+
 for (const [index, action] of sequence.entries()) {
   test(`Dexter stops playback on failed ${action} even if the model claims completion`, async () => {
     const f = fixture(n => n === index + 1 ? { ok: false, error: 'input_guard_expired' } : { ok: true })

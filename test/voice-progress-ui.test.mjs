@@ -10,7 +10,7 @@ const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf
 
 // Run the whole client against an in-memory DSH host. Provide a synthetic
 // AudioContext, hook storage, and a surface for the pet's HTML and handlers.
-async function setup(t) {
+async function setup(t, { offline = false, nativePet = false } = {}) {
   const f = fixture({ enabled: true })
   const { engine } = f
   engine.updateConfig({ voiceInputHold: true, voiceOnsetHold: true, voiceFastDirection: true })
@@ -27,9 +27,17 @@ async function setup(t) {
       return { style: {}, addEventListener: (event, fn) => buttons.set(selector + event, fn) }
     },
   }
-  let spec, dispose
-  vm.runInNewContext(source, {
-    setTimeout, clearTimeout,
+  let spec, dispose, deadline
+  const sandbox = {
+    setTimeout(fn, ms) {
+      if (ms !== 240) return setTimeout(fn, ms)
+      deadline = fn
+      return fn
+    },
+    clearTimeout(timer) {
+      if (timer === deadline) deadline = null
+      else clearTimeout(timer)
+    },
     navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
     window: {
       __ModuleLoader__: { load(value) { spec = value } },
@@ -46,14 +54,21 @@ async function setup(t) {
       close() {}
     },
     async fetch(path, options) {
-      if (path.endsWith('/status')) return { json: async () => ({ ok: true, nativePet: false, snapshot: engine.getSnapshot() }) }
-      if (path.endsWith('/pet/sync')) return { json: async () => ({ ok: true, nativePet: false }) }
+      if (path.endsWith('/status')) return { json: async () => ({ ok: true, nativePet, snapshot: engine.getSnapshot() }) }
+      if (path.endsWith('/pet/sync')) {
+        const body = JSON.parse(options.body)
+        if (body.voiceOnset && offline) throw new Error('sync offline')
+        if (nativePet) engine.updatePetUi(body)
+        return { json: async () => ({ ok: true, nativePet }) }
+      }
       requests.push(path)
+      if (offline && path.includes('/onset')) throw new Error('offline')
       if (path.includes('/onset')) return { ok: true, json: async () => ({ ok: true, held: false }) } // Delivered manually.
       const res = await http.post(path, Buffer.from(options.body))
       return { ok: true, json: async () => res.body }
     },
-  })
+  }
+  vm.runInNewContext(source, sandbox)
   const states = [], cleanup = []
   let first = true, idx = 0, flush
   const react = {
@@ -93,18 +108,59 @@ async function setup(t) {
   })
   render()
   await tick()
-  buttons.get('#sd-pet-micclick')()
+  if (nativePet) sandbox.window.__DSH_SKYDIVE_WAKE_PET__()
+  else buttons.get('#sd-pet-micclick')()
   await tick()
   const samples = Float32Array.from({ length: 320 * 36 }, (_, i) =>
     i >= 320 * 24 && i % 320 < 240 ? 0.22 * Math.sin(i * Math.PI / 16) : 0)
   audio.onaudioprocess({ inputBuffer: { getChannelData: () => samples } })
   assert.match(requests[0], /\/voice\/onset/)
-  engine.updatePetUi({ speaking: true, listening: true })
+  if (!nativePet) engine.updatePetUi({ speaking: true, listening: true })
   return { ...f, speech, recognizing: recognizing.promise, post: http.post, publish, frame,
+    expire: () => deadline?.(),
     displays: () => [host.innerHTML, render(), Object.values(engine._buildDesktopPetPayload()).join(' ')],
     flush: surface => surface === 'pet' ? buttons.get('#sd-pet-flushclick') : flush,
     host, requests, done: run.promise }
 }
+
+for (const nativePet of [false, true]) {
+  for (const offline of [false, true]) {
+    test('missing pause snapshot warns until confirmed, native=' + nativePet + ', lost=' + offline, async t => {
+      const f = await setup(t, { offline, nativePet })
+      await tick()
+      assert.equal(f.requests.length, offline ? 2 : 1)
+      const visible = () => f.displays().slice(nativePet ? 1 : 0, nativePet ? 3 : 2)
+      for (const value of visible()) assert.match(value, /等待暂停确认/)
+      f.expire()
+      for (const value of visible()) {
+        assert.match(value, /暂停未确认/)
+        assert.match(value, /动作可能仍在执行，需要立即停止请按 Esc/)
+        assert.doesNotMatch(value, /已暂停新动作/)
+      }
+      assert.equal((await f.post(f.requests[0])).body.held, true)
+      for (const value of visible()) {
+        assert.match(value, /已暂停新动作/)
+        assert.doesNotMatch(value, /暂停未确认/)
+      }
+    })
+  }
+}
+
+test('an earlier recognition ending after the deadline exposes an unconfirmed second onset', async t => {
+  const f = await setup(t)
+  const base = f.engine.getSnapshot()
+  f.publish({ ...base, voiceInputPending: true })
+  f.expire()
+  for (const value of f.displays().slice(0, 2)) {
+    assert.match(value, /已暂停新动作/)
+    assert.doesNotMatch(value, /暂停未确认/)
+  }
+  f.publish(f.engine.getSnapshot())
+  for (const value of f.displays().slice(0, 2)) {
+    assert.match(value, /暂停未确认/)
+    assert.doesNotMatch(value, /已暂停新动作/)
+  }
+})
 
 for (const surface of ['pet', 'console']) {
   test(surface + ' signals local speech, confirmed hold, recognition and new frame in order', { timeout: 4000 }, async t => {

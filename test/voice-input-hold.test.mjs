@@ -34,6 +34,143 @@ function onsetUrl(id, scope, cancel = false) {
     '&scope=' + encodeURIComponent(scope) + (cancel ? '&cancel=1' : '')
 }
 
+async function candidateTask(t, opts = {}, config = {}) {
+  const f = setup(t, opts)
+  const { engine } = f
+  assert.equal(engine.getConfig().voiceEarlyGuard, false)
+  assert.equal(engine.updateConfig({ voiceEarlyGuard: 'true' }).voiceEarlyGuard, false)
+  engine.updateConfig({ voiceOnsetHold: true, voiceEarlyGuard: true, ...config })
+  const server = voiceServer(engine, async () => '改到上边')
+  t.after(server.dispose)
+  const run = await engine.start('选择左边')
+  await f.ready
+  const scope = engine.voiceOnsetScope()
+  const candidate = async (at = Date.now(), target = scope) => {
+    const url = '/skydive/voice/candidate?at=' + at + '&scope=' + encodeURIComponent(target)
+    return (await server.post(url, Buffer.alloc(0))).body.deferred
+  }
+  return { ...f, scope, candidate, post: server.post, done: run.promise }
+}
+
+for (const flag of ['voiceEarlyGuard', 'voiceOnsetHold', 'voiceInputHold', 'voiceMicroTurn']) {
+  test('candidate requires ' + flag + ' at task start', options, async t => {
+    const f = await candidateTask(t, {}, { [flag]: false })
+    f.engine.updateConfig({ [flag]: true })
+    assert.equal(await f.candidate(Date.now(), f.engine.voiceOnsetScope()), false)
+    f.tail.resolve('k left\ndone original\n')
+    assert.equal((await f.done).status, 'completed')
+    assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+  })
+}
+
+test('a short sound delays input once without reporting a pause or invalidating the model', options, async t => {
+  const f = await candidateTask(t)
+  const now = Date.now()
+  assert.equal(await f.candidate(now, 'other'), false)
+  for (const at of [now - 200, now + 5000, 'invalid', '']) assert.equal(await f.candidate(at), false)
+  assert.equal(await f.candidate(), true)
+  const session = f.engine._sessionCtx
+  const initial = session.voiceCandidate
+  f.tail.resolve('k left\ndone original\n')
+  await f.tailFinished
+  await delay(15)
+  assert.equal(await f.candidate(), false)
+  assert.equal(session.voiceCandidate, initial)
+  assert.deepEqual(f.actions, [])
+  assert.equal(f.engine.getSnapshot().voiceInputPending, false)
+  assert.equal(f.engine.getSnapshot().voiceProgress, null)
+  assert.equal((await f.done).status, 'completed')
+  assert.equal(session.voiceCandidate, null)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.captures(), 1)
+  assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['left', 1]])
+})
+
+for (const [label, text] of [['pre-move', 'c 10 20\nt stale\n'], ['streaming', 't stale'], ['done', 'done stale\n']]) {
+  test('confirmed onset retires delayed ' + label + ' before recognition', options, async t => {
+    const f = await candidateTask(t, { streaming: label === 'streaming' })
+    assert.equal(await f.candidate(), true)
+    f.calls[0].onTextDelta(text)
+    if (label !== 'streaming') f.tail.resolve('')
+    await delay(15)
+    assert.deepEqual(f.actions, [])
+    assert.equal(f.engine.state.status, 'running')
+    const url = onsetUrl('v2_' + Date.now() + '_early', f.scope)
+    assert.equal((await f.post(url)).body.held, true)
+    assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+    f.tail.resolve('\ndone stale\n')
+    await f.tailFinished
+    assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recording')
+    assert.deepEqual(f.actions, [])
+    assert.equal((await f.post(url.replace('/onset', '/utterance'))).body.intent, 'steer')
+    assert.equal((await f.done).status, 'completed')
+    assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['up', 2]])
+  })
+}
+
+for (const reason of ['stop', 'takeover', 'settings']) {
+  test('candidate releases immediately on ' + reason, options, async t => {
+    const f = await candidateTask(t)
+    const session = f.engine._sessionCtx
+    assert.equal(await f.candidate(), true)
+    f.tail.resolve('k left\ndone stale\n')
+    await f.tailFinished
+    if (reason === 'takeover') f.engine.native.emit('preempt', { reason: 'physical_keyboard_takeover' })
+    if (reason === 'stop') await f.engine.stop()
+    if (reason === 'settings') f.engine.updateConfig({ voiceEarlyGuard: false })
+    assert.equal(session.voiceCandidate, null)
+    assert.equal(await f.candidate(), false)
+    const status = { stop: 'stopped', takeover: 'paused_takeover', settings: 'completed' }
+    assert.equal((await f.done).status, status[reason])
+    assert.deepEqual(f.actions.map(a => a.combo), reason === 'settings' ? ['left'] : [])
+  })
+}
+
+for (const prefix of ['g old target\n', 'z 10 20 old\n']) {
+  test('candidate during asynchronous location blocks ' + prefix.trim(), options, async t => {
+    const f = await candidateTask(t)
+    const locating = Promise.withResolvers(), target = Promise.withResolvers()
+    f.engine.native.crop = async () => ({ ok: true, jpegBase64: 'YWJj', width: 200, height: 200 })
+    f.engine.grounderImpl = async () => { locating.resolve(); return target.promise }
+    f.calls[0].onTextDelta(prefix)
+    await locating.promise
+    assert.equal(await f.candidate(), true)
+    target.resolve({ x: 10, y: 20, text: '10 20' })
+    await delay(15)
+    assert.deepEqual(f.actions, [])
+    const upload = await pending(f.engine)
+    f.tail.resolve('done old\n')
+    upload.resolve('改到上边')
+    await upload.reply
+    assert.equal((await f.done).status, 'completed')
+    assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+  })
+}
+
+test('candidate after a click prevents the following text even when it is already queued', options, async t => {
+  const f = await candidateTask(t, {}, { clickToTypeSettleMs: 65 })
+  const clicked = Promise.withResolvers()
+  const act = f.engine.native.act
+  f.engine.native.act = async request => {
+    const result = await act(request)
+    if (request.action === 'click') clicked.resolve()
+    return result
+  }
+  f.tail.resolve('c 10 20\nt stale\ndone old\n')
+  await clicked.promise
+  await delay(10)
+  assert.equal(await f.candidate(), true)
+  await delay(80)
+  assert.equal(f.actions.at(-1).action, 'click')
+  const upload = await pending(f.engine)
+  assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'recognizing')
+  upload.resolve('改到上边')
+  await upload.reply
+  assert.equal((await f.done).status, 'completed')
+  assert.equal(f.actions.some(a => a.action.startsWith('type')), false)
+  assert.equal(f.actions.at(-1).combo, 'up')
+})
+
 test('voice onset is opt-in and binds a recording to the running task', options, async t => {
   const f = setup(t)
   const { post, dispose } = voiceServer(f.engine, async () => '改到上边')
@@ -644,9 +781,10 @@ test('a dispatched key drains once, queued keys are dropped', options, async t =
   assert.deepEqual(f.actions.map(a => a.combo), ['left', 'up'])
 })
 
-for (const approval of [true, false]) {
-  test('audio during guard release for ' + (approval ? 'approval' : 'completion'), options, async t => {
+for (const approval of [true, false]) for (const early of [false, true]) {
+  test((early ? 'candidate' : 'audio') + ' during guard release for ' + (approval ? 'approval' : 'completion'), options, async t => {
     const f = setup(t)
+    if (early) f.engine.updateConfig({ voiceOnsetHold: true, voiceEarlyGuard: true })
     const started = Promise.withResolvers()
     const release = Promise.withResolvers()
     f.engine.native.disarmGuard = async () => { started.resolve(); await release.promise; return { ok: true } }
@@ -654,6 +792,15 @@ for (const approval of [true, false]) {
     await f.ready
     f.tail.resolve(approval ? 'confirm Delete everything\nk left\n' : 'done stale\n')
     await started.promise
+    if (early) {
+      const scope = f.engine.voiceOnsetScope()
+      assert.equal(f.engine.deferVoiceCandidate(scope, Date.now()), true)
+      release.resolve()
+      await delay(15)
+      assert.equal(f.engine.state.status, 'running')
+      assert.equal(f.engine.state.pendingApproval, null)
+      assert.equal(f.engine.voiceOnsetScope(), scope)
+    }
     const upload = await pending(f.engine)
     release.resolve()
     await delay(20)
