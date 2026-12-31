@@ -41,7 +41,7 @@ public static class TakeoverBench {
     }
     static Request HandleAction(Request req) {
         string action = GetString(req, "action", "");
-        $(Get-NativeSection 'Interlocked.Exchange(ref _injecting, 1);' 'case "click":')
+        $(Get-NativeSection 'Interlocked.Exchange(ref _injecting, 1);' 'case "select_option":')
             $(Get-NativeSection 'case "drag":' 'case "scroll":')
             $(Get-NativeSection 'case "type":' 'case "wait":')
             case "combo": SendKeyCombo("ctrl+v"); break;
@@ -123,7 +123,8 @@ $code += @'
     static HashSet<int> held = new HashSet<int>();
     static short GetAsyncKeyState(int id) { return held.Contains(id) ? short.MinValue : (short)0; }
     static int GetSystemMetrics(int id) { return id >= SM_CXVIRTUALSCREEN ? 1001 : 0; }
-    static uint MapVirtualKey(uint vk, uint mode) { return vk; }
+    static int keyMapDelayMs;
+    static uint MapVirtualKey(uint vk, uint mode) { Thread.Sleep(keyMapDelayMs); return vk; }
     static IntPtr CallNextHookEx(IntPtr hook, int n, IntPtr w, IntPtr l) { return IntPtr.Zero; }
 
     static bool Deliver(int msg, object info) {
@@ -196,7 +197,7 @@ $code += @'
         before = after = null;
         fakeFg = new IntPtr(100); fakeFocus = new IntPtr(200);
         fakeTid = 42; fakePid = 17; queryFails = loseForeground = false;
-        focusQueryDelayMs = 0;
+        focusQueryDelayMs = keyMapDelayMs = 0;
         usePaste = changeFocusDuringPaste = false;
         fakeImeWnd = new IntPtr(300); fakeImeAvailable = false; failImeSet = false; failImeRestore = false;
         fakeImeOpen = 1; fakeImeMode = 7; imeSetCalls = 0; fakeImeSetResultZero = false;
@@ -215,6 +216,12 @@ $code += @'
         return Command("act", new Request {
             {"action", "type"}, {"text", text}, {"guardId", 41}, {"enter", enter},
             {"inputDeadlineMs", nowMs + budget}, {"expectedFgHandle", "100"}
+        });
+    }
+    static Request TimedAct(string action, long budget) {
+        return Command("act", new Request {
+            {"action", action}, {"guardId", 41}, {"inputDeadlineMs", nowMs + budget},
+            {"combo", "ctrl+v"}, {"x", 200}, {"y", 300}, {"x2", 900}
         });
     }
     static bool Error(Request result, string error) {
@@ -314,6 +321,52 @@ $code += @'
         Check(Error(TypeText("abc", 0), "input_deadline_exceeded") && calls == 0 && Clean(),
             "queued typing at deadline produces no input");
         Check((bool)Act("move")["ok"] && Output == "move", "expired deadline cleared for next action");
+        foreach (string action in new [] { "move", "key", "drag", "click", "mouse_down" }) {
+            Start();
+            Request timeout = TimedAct(action, 0);
+            Check(Error(timeout, "input_deadline_exceeded") && (bool)timeout["released"] &&
+                calls == 0 && Clean(), "queued " + action + " at deadline sends nothing");
+        }
+        Check((bool)TimedAct("key", 500)["ok"] && Output == "+17,+86,-86,-17" && Clean(),
+            "fresh combo accepted after expired actions");
+        Start();
+        keyMapDelayMs = 1;
+        Check(Error(TimedAct("key", 2), "input_deadline_exceeded") && calls == 0 && Clean(),
+            "combo expires during key mapping before OS submission");
+        Start();
+        Request singleKey = new Request { {"action", "key"}, {"combo", "enter"},
+            {"guardId", 41}, {"inputDeadlineMs", nowMs + 1} };
+        Check((bool)Command("act", singleKey)["ok"] && Output == "+13,-13" && Clean(),
+            "single key still releases after deadline during the hold");
+        Start();
+        Check(Error(TimedAct("click", 12), "input_deadline_exceeded") && Output == "move" && Clean(),
+            "click expires after positioning but before button down");
+        Start();
+        Check(Error(TimedAct("double_click", 36), "input_deadline_exceeded") &&
+            Output == "move,+1,-1" && Clean(), "expired double click stops after first complete click");
+        Start();
+        Check(Error(TimedAct("drag", 15), "input_deadline_exceeded") && Output == "move" && Clean(),
+            "drag expires before button down");
+        Start();
+        Request dragTimeout = TimedAct("drag", 43);
+        Check(Error(dragTimeout, "input_deadline_exceeded") && (bool)dragTimeout["released"] &&
+            Output == "move,+1,move,-1" && Clean(), "drag at deadline releases only the owned button");
+        Check((bool)TimedAct("move", 1)["ok"] && Output == "move,+1,move,-1,move" && Clean(),
+            "next movement has its own deadline after a partial drag");
+        Start();
+        before = (call, i) => { if (call == 4) Mouse(WM_LBUTTONDOWN); };
+        Request claimedDrag = TimedAct("drag", 43);
+        Drain();
+        Check(Error(claimedDrag, "input_deadline_exceeded") && Output == "move,+1,move" && Clean(),
+            "human button press during deadline cleanup suppresses the synthetic release");
+        Start();
+        after = (call, i) => { if (call == 3) limit = 0; };
+        Request blockedDrag = TimedAct("drag", 43);
+        Check(Error(blockedDrag, "input_deadline_exceeded") && !(bool)blockedDrag["released"] &&
+            Output == "move,+1,move" && IsReserved(1), "failed deadline cleanup retains button for retry");
+        Request oldRequest = new Request { {"inputDeadlineMs", nowMs - 1} };
+        Check((bool)Command("release_inputs", oldRequest)["ok"] && (bool)Command("release_inputs", oldRequest)["ok"] &&
+            Output == "move,+1,move,-1" && Clean(), "release_inputs ignores stale deadlines and releases exactly once");
         Start();
         fakeFg = new IntPtr(101);
         Check(Error(TypeText("abc", 500), "input_focus_changed") && calls == 0, "foreground changed in queue");

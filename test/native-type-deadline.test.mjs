@@ -5,22 +5,33 @@ import { EventEmitter } from 'node:events'
 import { SkydiveEngine } from '../lib/engine.js'
 import { NativeBridge } from '../lib/native-bridge.js'
 
-test('Windows NativeBridge adds a bounded input deadline only to act type requests', async () => {
-  const bridge = new NativeBridge({ platform: 'win32' })
+function recordingBridge(platform) {
+  const bridge = new NativeBridge({ platform })
   const writes = []
   bridge.proc = {
     killed: false,
     stdin: {
       writable: true,
       write(line) {
-        writes.push(JSON.parse(line))
         const request = JSON.parse(line)
-        queueMicrotask(() => bridge.pending.get(request.id)?.resolve({ ok: true }))
+        writes.push(request)
+        queueMicrotask(() => {
+          const entry = bridge.pending.get(request.id)
+          clearTimeout(entry.timer)
+          bridge.pending.delete(request.id)
+          entry.resolve(request.cmd === 'arm_guard' && request.nativeTakeover
+            ? { ok: true, nativeTakeover: true, guardId: 7 }
+            : { ok: true })
+        })
       },
     },
   }
   bridge.ensureStarted = async () => bridge.proc
+  return { bridge, writes }
+}
 
+test('without takeover, Windows NativeBridge limits only type requests', async () => {
+  const { bridge, writes } = recordingBridge('win32')
   const before = Date.now()
   await bridge.send('act', { action: 'type', text: 'cedar' }, 1000)
   const after = Date.now()
@@ -35,21 +46,28 @@ test('Windows NativeBridge adds a bounded input deadline only to act type reques
   assert.equal('inputDeadlineMs' in writes[2], false)
 })
 
-test('non-Windows bridges do not serialize an input deadline for type', async () => {
-  const bridge = new NativeBridge({ platform: 'darwin' })
-  const writes = []
-  bridge.proc = {
-    killed: false,
-    stdin: {
-      writable: true,
-      write(line) {
-        const request = JSON.parse(line)
-        writes.push(request)
-        queueMicrotask(() => bridge.pending.get(request.id)?.resolve({ ok: true }))
-      },
-    },
+test('Windows guard bounds queued input without putting expiry on wait or cleanup', async () => {
+  const { bridge, writes } = recordingBridge('win32')
+  await bridge.armGuard({ nativeTakeover: true })
+  for (const action of ['move', 'click', 'double_click', 'right_click', 'drag', 'key',
+    'mouse_down', 'mouse_up', 'scroll', 'switch_window', 'select_option', 'type']) {
+    const before = Date.now()
+    await bridge.act({ action }, 1000)
+    const after = Date.now()
+    const request = writes.at(-1)
+    assert.equal(request.guardId, 7)
+    const budget = action === 'type' ? 600 : 750
+    assert.ok(request.inputDeadlineMs >= before + budget && request.inputDeadlineMs <= after + budget, action)
   }
-  bridge.ensureStarted = async () => bridge.proc
+  await bridge.act({ action: 'wait' }, 1000)
+  await bridge.releaseInputs()
+  await bridge.disarmGuard()
+  assert.deepEqual(writes.slice(-3).map(r => r.cmd), ['act', 'release_inputs', 'disarm_guard'])
+  for (const request of writes.slice(-3)) assert.equal('inputDeadlineMs' in request, false)
+})
+
+test('non-Windows bridges do not serialize an input deadline for type', async () => {
+  const { bridge, writes } = recordingBridge('darwin')
   await bridge.send('act', { action: 'type', text: 'cedar' }, 1000)
   assert.equal('inputDeadlineMs' in writes[0], false)
 })

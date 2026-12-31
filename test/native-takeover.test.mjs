@@ -406,6 +406,7 @@ test('a hotkey upgrade can only stop the pause with a matching guard ID', { time
 
 for (const failure of [
   { ok: false, error: 'input_guard_expired' },
+  { ok: false, error: 'input_deadline_exceeded', released: true },
   { ok: false, error: 'input_incomplete', released: false },
 ]) {
   test(`${failure.error} fails the task despite a streamed completion`, { timeout: 3000 }, async t => {

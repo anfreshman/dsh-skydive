@@ -753,18 +753,21 @@ namespace SkydiveNative
             if (_armed < 0) throw new OperationCanceledException("input_preempted");
         }
 
-        private static void CheckTypeTarget()
+        private static void CheckInputDeadline()
         {
             CheckTakeover();
             if (_inputDeadlineMs > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _inputDeadlineMs)
                 throw new OperationCanceledException("input_deadline_exceeded");
+        }
+
+        private static void CheckTypeTarget()
+        {
+            CheckInputDeadline();
             if (_typeExpectedFgHandle.Length == 0) return;
             IntPtr fgHwnd;
             IntPtr focusHwnd = TryGetFocusedChildHwnd(out fgHwnd);
             // A focus lookup can outlast the deadline or a human takeover.
-            CheckTakeover();
-            if (_inputDeadlineMs > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _inputDeadlineMs)
-                throw new OperationCanceledException("input_deadline_exceeded");
+            CheckInputDeadline();
             if (fgHwnd == IntPtr.Zero ||
                 !string.Equals(fgHwnd.ToInt64().ToString(), _typeExpectedFgHandle, StringComparison.Ordinal) ||
                 focusHwnd == IntPtr.Zero || focusHwnd != _typeExpectedFocus)
@@ -842,7 +845,7 @@ namespace SkydiveNative
                         }
                     }
                     // Enter can legitimately change focus. Always finish the
-                    // matching release, even if the typing deadline elapsed.
+                    // matching release, even if the input deadline elapsed.
                     if (inputs.Length > 0 && !IsRelease(inputs[0])) CheckTypeTarget();
                     else CheckTakeover();
                     for (int i = 0; i < inputs.Length; ++i)
@@ -1000,9 +1003,12 @@ namespace SkydiveNative
                             (_armed != 1 || _guardId <= 0 || GetInt(req, "guardId", -1) != _guardId))
                             return new Dictionary<string, object> { { "ok", false }, { "error", "input_guard_expired" } };
                         string requestedAction = GetString(req, "action", "");
+                        // Check the serial queue before any side effect. Every
+                        // subsequent non-release SendTracked checks it again.
+                        _inputDeadlineMs = GetLong(req, "inputDeadlineMs", 0);
+                        CheckInputDeadline();
                         if (requestedAction == "type")
                         {
-                            _inputDeadlineMs = GetLong(req, "inputDeadlineMs", 0);
                             _typeExpectedFgHandle = GetString(req, "expectedFgHandle", "");
                             IntPtr fg;
                             _typeExpectedFocus = TryGetFocusedChildHwnd(out fg);
@@ -1263,7 +1269,7 @@ namespace SkydiveNative
             if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
             try
             {
-                CheckTakeover();
+                CheckInputDeadline();
                 if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
                 else ShowWindow(hWnd, SW_SHOW);
 
@@ -1281,9 +1287,9 @@ namespace SkydiveNative
                 {
                     if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
                     if (tgtTid != 0 && tgtTid != curTid) attachedTgt = AttachThreadInput(curTid, tgtTid, true);
-                    CheckTakeover();
+                    CheckInputDeadline();
                     BringWindowToTop(hWnd);
-                    CheckTakeover();
+                    CheckInputDeadline();
                     SetForegroundWindow(hWnd);
                 }
                 finally
@@ -1294,6 +1300,7 @@ namespace SkydiveNative
                 Thread.Sleep(110);
                 return GetForegroundWindow() == hWnd || IsWindowVisible(hWnd);
             }
+            catch (OperationCanceledException) { throw; }
             catch { return false; }
         }
 

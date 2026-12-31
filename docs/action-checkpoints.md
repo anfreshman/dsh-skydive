@@ -562,17 +562,42 @@ node bench/checkpoint-window-handoff.mjs "--voice-sensevoice=$model" --backgroun
 
 ### 虚拟时序重放
 
-从两批 v28 实际时间戳生成每组 24 次，共 216 次。旧候选通知附加 0、10、15、16、20 或 32 ms 延迟时，旧键泄漏依次为 0/24、0/24、1/24、12/24、13/24、16/24。预通知全部丢失时为 16/24。预通知全部丢失且假设按钮早 100 ms 按下、请求晚 40 ms 到达时为 0/24。假设按钮在预通知时间之后 30 ms 才按下，仍有 13/24 次旧键泄漏。脚本只测内存引擎里的旧键是否派发，不测人类反应、浏览器或原生桥。见 [v29 时序回放结果](../../outputs/skydive-v29-preview-replay.json)。
+从两批 v28 实际时间戳生成每组 24 次，共 216 次。仅预通知附加 0、10、15、16、20 或 32 ms 延迟时，旧键泄漏依次为 0/24、0/24、1/24、12/24、13/24、16/24。预通知全部丢失时为 16/24。预通知全部丢失且假设按钮早 100 ms 按下、请求晚 40 ms 到达时为 0/24。假设按钮在预通知时间之后 30 ms 才按下，仍有 13/24 次旧键泄漏。脚本只测内存引擎里的旧键是否派发，不测人类反应、浏览器或原生桥。见 [v29 时序回放结果](../../../outputs/skydive-v29-preview-replay.json)。
 
 ### 离线语音与隔离 Chrome
 
 带噪合成普通话、离线 SenseVoice、脚本模型和可重排表单各 12 次，两个时间偏移共 24 次。所有 24 次按钮按下都复用了同一录音编号，服务端暂停确认均早于旧回复。偏移 8 ms 和 11 ms 时首次动作正确各 10/12，历史严格评分各 8/12，旧点击、写入和其他动作均为 0。四条因方向短句识别不稳而暂停的样本中，模拟用户明确选择方向后 4/4 都等待第 2 帧并在移动过的表单上正确写入。它们仍保留为首轮失败。
 
-同参数但不按按钮的通知丢失对照，在偏移 8 ms 时首次动作正确 4/12、旧动作 8/12，在偏移 11 ms 时首次动作正确 5/12、旧动作 7/12。该实验表明提前请求在这组样本中补上了预通知丢失窗口，不能说明真人语音或真实桌面上总能及时按到。详细结果分别见 [8 ms 主动暂停](../../outputs/skydive-v29-press-8.json)、[11 ms 主动暂停](../../outputs/skydive-v29-press-11.json)、[8 ms 丢失对照](../../outputs/skydive-v29-drop.json) 和 [11 ms 丢失对照](../../outputs/skydive-v29-drop-11.json)。
+同参数但不按按钮的通知丢失对照，在偏移 8 ms 时首次动作正确 4/12、旧动作 8/12，在偏移 11 ms 时首次动作正确 5/12、旧动作 7/12。该实验表明提前请求在这组样本中补上了预通知丢失窗口，不能说明真人语音或真实桌面上总能及时按到。详细结果分别见 [8 ms 主动暂停](../../../outputs/skydive-v29-press-8.json)、[11 ms 主动暂停](../../../outputs/skydive-v29-press-11.json)、[8 ms 丢失对照](../../../outputs/skydive-v29-drop.json) 和 [11 ms 丢失对照](../../../outputs/skydive-v29-drop-11.json)。
 
 专项暂停及 UI 测试 305/305，全量 `npm run test:isolated` 642/642。验证只使用合成语音、离线识别和隔离 Chrome。没有真人麦克风、原生 Windows/macOS 键鼠接管或跨应用操作测量，不能据此宣称达到 OpenAI Skydive。
 
 ```powershell
 node --test test/voice-input-hold.test.mjs test/voice-phrase-tail.test.mjs test/voice-progress-ui.test.mjs
+npm run test:isolated
+```
+
+
+### v29 复现
+
+在插件目录运行。第二条命令中的 `$model` 指向本地 SenseVoice 模型，另一次将偏移改为 11。去掉 `--manual-press` 可复现只丢预通知的对照。历史严格评分未满分时会返回非零状态。
+
+```powershell
+node bench/voice-preview-replay.mjs ../../outputs/skydive-v28-verified-8.json ../../outputs/skydive-v28-verified-11.json
+node bench/checkpoint-window-handoff.mjs "--voice-sensevoice=$model" --background --preview --reply-delay=55 --speech-offset=8 --confirm-direction --drop-preview --manual-press
+```
+
+## v30 Windows 原生队列里的过期输入
+
+以前，调用方停止等待后，原生队列里的旧点击仍可能执行。现在 Windows 开启 `nativeTakeover` 并成功绑定 `guardId` 后，桥接会在发给原生进程前为每个非等待动作写入截止时间。普通输入预留最多 250 ms 用于松键和回报，文本输入仍预留最多 1800 ms 处理剪贴板等清理。两者均最多占超时时间的 40%。未开启接管时仍只有文本输入携带期限。macOS 行为不变。
+
+原生端在取出动作、发送各批新输入和切换前台窗口前检查期限。过期时返回 `input_deadline_exceeded` 并尝试释放仍由程序持有的按键。引擎即使收到模型的完成声明也会阻断后续动作。单独的清理命令无截止时间。已经交给系统的组合键和已完成的第一次点击无法撤回。拖拽中松键可能造成放置。检查依赖系统时钟，不能保证按下暂停后所有已排队动作立即取消。
+
+Windows 原生源码编译成功，未启动原生桥。内存接管测试 80/80，新增 16 项，包含排队过期、双击和拖拽中途超时、人工接管松键、释放失败后重试及新动作恢复。桥接和引擎专项 43/43，隔离套件 644/644。所有原生行为实验使用模拟系统与虚拟时钟。真人接管和生产模型仍需单独验证。
+
+```powershell
+powershell.exe -NoProfile -File bench/native-takeover.ps1
+powershell.exe -NoProfile -File bench/clipboard-guard.ps1
+node --test test/native-type-deadline.test.mjs test/native-takeover.test.mjs test/native-shutdown.test.mjs
 npm run test:isolated
 ```
