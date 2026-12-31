@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
+import { mixBackground } from '../bench/voice-background.mjs'
 
 // Exercise the actual VAD and WAV encoder without booting the UI or audio devices.
 const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
@@ -15,7 +16,9 @@ const encoder = fragment('function encodePcm16Wav(', 'function downsampleTo16k('
 const controller = fragment('const voiceController = (() => {', 'const STATUS_META =')
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
-async function fixture(enabled, scope = '', respond, { early, prime = true, version, split = false } = {}) {
+async function fixture(enabled, scope = '', respond, {
+  early, prime = true, version, split = false, preview = false,
+} = {}) {
   let now = 1700000000000
   const calls = []
   const timers = new Map()
@@ -60,7 +63,8 @@ async function fixture(enabled, scope = '', respond, { early, prime = true, vers
   voice.setVoiceSnapshot({ config: {
     voiceTurnPrefetch: enabled, voiceEarlyGuard: early, voiceSplitOnset: split,
   },
-    voiceOnsetScope: scope, voiceCandidateVersion: version, voiceSplitOnsetEnabled: split })
+    voiceOnsetScope: scope, voiceCandidateVersion: version, voiceSplitOnsetEnabled: split,
+    voiceCandidatePreviewEnabled: preview })
   assert.equal((await voice.start()).ok, true)
   const silence = new Int16Array(320)
   // Let the filter settle before the first silent frame so the count is exact.
@@ -145,6 +149,113 @@ test('two strong frames send metadata only, preserving seven-frame onset and WAV
   pause(24)
   assert.equal(calls.length, 3)
   utterance(calls[2], calls[1].turn, phraseFrames + 24)
+})
+
+const previewOptions = { early: true, prime: false, version: 2, preview: true }
+
+test('a weak lead-in previews speech one frame early without changing the tonal candidate or WAV', async () => {
+  const recordings = []
+  for (const preview of [false, true]) {
+    const f = await fixture(false, 'run+1', null, { ...previewOptions, preview })
+    f.speak(1, true)
+    assert.equal(f.calls.length, 0)
+    f.speak(1)
+    assert.equal(f.calls.length, preview ? 1 : 0)
+    f.speak(1)
+    const candidate = f.calls.at(-1)
+    assert.equal(candidate.path, '/skydive/voice/candidate')
+    assert.equal(candidate.profile, 'tonal')
+    assert.equal(candidate.at, String(1700000000000 + 27 * 20))
+    if (preview) {
+      const first = f.calls[0]
+      assert.equal(first.path, candidate.path)
+      assert.equal(first.method, 'POST')
+      assert.equal(first.profile, 'preview')
+      assert.equal(first.scope, 'run+1')
+      assert.ok(first.id)
+      assert.notEqual(first.id, candidate.id)
+      assert.equal(Number(candidate.at) - Number(first.at), 20)
+      assert.equal(first.body, undefined)
+      assert.equal(first.turn, null)
+    }
+    f.speak(3)
+    assert.equal(f.voice.getState().speaking, false)
+    f.speak(1)
+    assert.equal(f.calls.at(-1).path, '/skydive/voice/onset')
+    f.speak(5)
+    f.pause(24)
+    assert.equal(f.calls.length, preview ? 4 : 3)
+    utterance(f.calls.at(-1), f.calls.at(-2).turn, phraseFrames + 24)
+    recordings.push(Buffer.from(f.calls.at(-1).body))
+  }
+  assert.deepEqual(recordings[1], recordings[0])
+})
+
+test('preview requires an active guard and a contiguous voiced lead-in before the first strong frame', async () => {
+  for (const [scope, early, gap] of [['', true, 0], ['active', false, 0], ['active', true, 1]]) {
+    const f = await fixture(false, scope, null, { ...previewOptions, early })
+    f.speak(1, true)
+    f.pause(gap)
+    f.speak(1)
+    assert.equal(f.calls.length, 0)
+    f.speak(1)
+    assert.deepEqual(f.calls.map(c => c.profile), scope && early ? ['tonal'] : [])
+  }
+})
+
+test('preview alone never records, uploads or sends follow-ups and has a 300 ms cooldown', async () => {
+  const f = await fixture(false, 'active', null, previewOptions)
+  for (const silence of [0, 10, 1]) {
+    f.pause(silence)
+    f.speak(1, true)
+    f.speak(1)
+    assert.equal(f.calls.length, silence === 1 ? 2 : 1)
+  }
+  f.pause(24)
+  assert.equal(f.voice.getState().speaking, false)
+  assert.equal(f.voice.flushNow(), false)
+  assert.deepEqual(f.calls.map(c => [c.path, c.profile, c.body]), [
+    ['/skydive/voice/candidate', 'preview', undefined],
+    ['/skydive/voice/candidate', 'preview', undefined],
+  ])
+  assert.equal(Number(f.calls[1].at) - Number(f.calls[0].at), 300)
+})
+
+test('disabling preview before a strong frame retains normal candidate detection', async () => {
+  const f = await fixture(false, 'active', null, previewOptions)
+  f.speak(1, true)
+  f.voice.setVoiceSnapshot({ config: { voiceEarlyGuard: true }, voiceOnsetScope: 'active',
+    voiceCandidatePreviewEnabled: false, voiceCandidateVersion: 2 })
+  f.speak(1)
+  assert.equal(f.calls.length, 0)
+  f.speak(1)
+  assert.deepEqual(f.calls.map(c => c.profile), ['tonal'])
+})
+
+test('stopping after a preview sends no cancellation or audio', async () => {
+  const f = await fixture(false, 'active', null, previewOptions)
+  f.speak(1, true)
+  f.speak(1)
+  f.voice.stop()
+  assert.equal(f.voice.flushNow(), false)
+  assert.deepEqual(f.calls.map(c => [c.profile, c.body]), [['preview', undefined]])
+})
+
+test('changing scope resets preview cooldown and discards previous lead-in evidence', async () => {
+  const f = await fixture(false, 'first', null, previewOptions)
+  f.speak(1, true)
+  f.speak(1)
+  f.pause(1)
+  f.speak(1, true)
+  f.voice.setVoiceSnapshot({ config: { voiceEarlyGuard: true }, voiceOnsetScope: 'second',
+    voiceCandidatePreviewEnabled: true, voiceCandidateVersion: 2 })
+  f.speak(1)
+  assert.equal(f.calls.length, 1)
+  f.pause(1)
+  f.speak(1, true)
+  f.speak(1)
+  assert.deepEqual(f.calls.map(c => [c.scope, c.profile]), [['first', 'preview'], ['second', 'preview']])
+  assert.ok(Number(f.calls[1].at) - Number(f.calls[0].at) < 300)
 })
 
 test('short noises cannot record or upload, and resumed candidates wait for the 340 ms deadline', async () => {
@@ -637,6 +748,41 @@ test('fifth-frame split evidence rejects continuous dual-tone prompts after nois
     assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
   }
 })
+
+for (const background of [false, true]) {
+  test('matching unequal dual-tone bursts cannot join after a gap, background=' + background, async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    const pcm = new Int16Array(19 * 320)
+    function burst(start, gains) {
+      for (let i = 0; i < gains.length * 320; i++) {
+        pcm[start * 320 + 32 + i] = gains[Math.floor(i / 320)] *
+          (Math.sin(2 * Math.PI * 500 * i / 16000) + 0.6 * Math.sin(2 * Math.PI * 1336 * i / 16000))
+      }
+    }
+    burst(0, [2500, 6900])
+    burst(13, [6900, 5200, 4100, 2900, 600])
+    if (background) mixBackground(Buffer.from(pcm.buffer))
+    for (let i = 0; i < pcm.length; i += 320) f.feed(pcm.subarray(i, i + 320), 1)
+    assert.equal(f.voice.getState().speaking, false)
+    assert.equal(f.voice.flushNow(), false)
+    assert.ok(f.calls.length > 0)
+    assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
+  })
+
+  test('harmonic speech can still join after an interrupted syllable, background=' + background, async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    const pcm = new Int16Array(20 * 320)
+    pcm.set(f.tone.map(x => x / 5))
+    pcm.set(f.tone, 320)
+    pcm.set(f.tone, 640)
+    const gains = [3.3, 2.4, 1.65, 1.05, 0.35]
+    gains.forEach((gain, i) => pcm.set(f.harmonic.map(x => x * gain), (15 + i) * 320))
+    if (background) mixBackground(Buffer.from(pcm.buffer))
+    for (let i = 0; i < pcm.length; i += 320) f.feed(pcm.subarray(i, i + 320), 1)
+    assert.equal(f.voice.getState().speaking, true)
+    assert.equal(f.calls.at(-1).joined, '1')
+  })
+}
 
 test('split onset keeps the conservative two-frame and weak-return boundaries', async () => {
   for (const scenario of ['two-frame', 'weak-return', 'aperiodic-return', 'beep', 'fading beep']) {

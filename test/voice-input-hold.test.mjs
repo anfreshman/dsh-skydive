@@ -38,6 +38,8 @@ async function candidateTask(t, opts = {}, config = {}) {
   const f = setup(t, opts)
   const { engine } = f
   assert.equal(engine.getConfig().voiceEarlyGuard, false)
+  assert.equal(engine.getConfig().voiceCandidatePreview, false)
+  assert.equal(engine.updateConfig({ voiceCandidatePreview: 'true' }).voiceCandidatePreview, false)
   assert.equal(engine.getConfig().voiceSplitOnset, false)
   assert.equal(engine.updateConfig({ voiceSplitOnset: 'true' }).voiceSplitOnset, false)
   assert.equal(engine.updateConfig({ voiceEarlyGuard: 'true' }).voiceEarlyGuard, false)
@@ -222,6 +224,113 @@ test('a tonal resume delivered at age 380 ms extends the original candidate to 4
   assert.deepEqual(f.actions.map(a => a.combo), ['left'])
 })
 
+for (const flag of ['voiceCandidatePreview', 'voiceEarlyGuard', 'voiceOnsetHold', 'voiceInputHold', 'voiceMicroTurn', 'dexterEnabled']) {
+  test('preview checks the initial setting of ' + flag, options, async t => {
+    const dexter = flag === 'dexterEnabled'
+    const f = await candidateTask(t, {}, { voiceCandidatePreview: true, [flag]: dexter })
+    assert.equal(f.engine.getSnapshot().voiceCandidatePreviewEnabled, false)
+    f.engine.updateConfig({ [flag]: !dexter })
+    assert.equal(f.engine.getSnapshot().voiceCandidatePreviewEnabled, false)
+    assert.equal(await f.candidate(Date.now(), f.engine.voiceOnsetScope(), 'weak', 'preview'), false)
+    await f.engine.stop()
+    await f.done
+  })
+}
+
+test('preview expires from issuance, cannot be extended and has a separate cooldown', options, async t => {
+  const f = await candidateTask(t, {}, { voiceCandidatePreview: true })
+  assert.equal(f.engine.getSnapshot().voiceCandidatePreviewEnabled, true)
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  const send = (time, id = 'current') => f.candidate(time, f.scope, id, 'preview')
+  assert.equal(await send(at - 100), false)
+  assert.equal(await send(at, ''), false)
+  t.mock.timers.tick(40)
+  assert.equal(await send(at), true)
+  assert.equal(await send(at + 40), false)
+  assert.equal(await f.adjust('resume', at), false)
+  assert.equal(await f.adjust('end', at), false)
+  t.mock.timers.tick(59)
+  assert.equal(f.engine._sessionCtx.voiceCandidate.preview, true)
+  t.mock.timers.tick(1)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+  t.mock.timers.tick(199)
+  assert.equal(await send(at + 299), false)
+  t.mock.timers.tick(1)
+  assert.equal(await send(at + 300), true)
+  t.mock.timers.tick(100)
+  assert.equal(await f.candidate(), true)
+  t.mock.timers.reset()
+  await f.engine.stop()
+  await f.done
+})
+
+test('a late preview cannot replace a full candidate or bypass its cooldown', options, async t => {
+  const f = await candidateTask(t, {}, { voiceCandidatePreview: true })
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  assert.equal(await f.candidate(at), true)
+  const full = f.engine._sessionCtx.voiceCandidate
+  assert.equal(await f.candidate(at - 20, f.scope, 'weak', 'preview'), false)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, full)
+  t.mock.timers.tick(200)
+  assert.equal(await f.candidate(Date.now(), f.scope, 'weak', 'preview'), false)
+  t.mock.timers.reset()
+  await f.engine.stop()
+  await f.done
+})
+
+test('a delayed predecessor cannot shorten a preview or displace its same-tick successor', options, async t => {
+  const f = await candidateTask(t, {}, { voiceCandidatePreview: true })
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  assert.equal(await f.candidate(at, f.scope, 'weak', 'preview'), true)
+  const pending = f.engine._sessionCtx.voiceCandidate
+  t.mock.timers.tick(5)
+  assert.equal(await f.candidate(at - 185, f.scope, 'late'), false)
+  t.mock.timers.tick(15)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, pending)
+  assert.equal(await f.candidate(at, f.scope, 'speech', 'tonal'), true)
+  assert.equal(f.engine._sessionCtx.voiceCandidate.id, 'speech')
+  t.mock.timers.reset()
+  await f.engine.stop()
+  await pending.promise
+  await f.done
+})
+
+test('a full speech candidate inherits the waiters of an early preview without an input gap', options, async t => {
+  const f = await candidateTask(t, {}, { voiceCandidatePreview: true })
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  assert.equal(await f.candidate(at, f.scope, 'preview', 'preview'), true)
+  const preview = f.engine._sessionCtx.voiceCandidate
+  const waiter = preview.promise
+  f.tail.resolve('k left\ndone original\n')
+  await f.tailFinished
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(f.actions, [])
+  let released = false
+  waiter.then(() => { released = true })
+  t.mock.timers.tick(40)
+  assert.equal(await f.candidate(at + 40, f.scope, 'speech', 'tonal'), true)
+  assert.notEqual(f.engine._sessionCtx.voiceCandidate.promise, waiter)
+  assert.equal(f.engine._sessionCtx.voiceCandidate.preview, false)
+  await Promise.resolve()
+  assert.equal(released, false)
+  t.mock.timers.tick(419)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(released, false)
+  assert.deepEqual(f.actions, [])
+  t.mock.timers.tick(1)
+  await waiter
+  assert.equal(released, true)
+  t.mock.timers.reset()
+  assert.equal((await f.done).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.captures(), 1)
+})
+
 test('unsupported profiles and requests without IDs cannot extend the initial guard', options, async t => {
   const f = await candidateTask(t)
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
@@ -319,25 +428,28 @@ for (const [label, text] of [['pre-move', 'c 10 20\nt stale\n'], ['streaming', '
   })
 }
 
-for (const reason of ['stop', 'takeover', 'settings']) {
-  test('candidate releases immediately on ' + reason, options, async t => {
-    const f = await candidateTask(t)
-    const session = f.engine._sessionCtx
-    const at = Date.now()
-    assert.equal(await f.candidate(at), true)
-    assert.equal(await f.adjust('resume', at), true)
-    f.tail.resolve('k left\ndone stale\n')
-    await f.tailFinished
-    if (reason === 'takeover') f.engine.native.emit('preempt', { reason: 'physical_keyboard_takeover' })
-    if (reason === 'stop') await f.engine.stop()
-    if (reason === 'settings') f.engine.updateConfig({ voiceEarlyGuard: false })
-    assert.equal(session.voiceCandidate, null)
-    assert.equal(await f.adjust('end', at), false)
-    assert.equal(await f.candidate(), false)
-    const status = { stop: 'stopped', takeover: 'paused_takeover', settings: 'completed' }
-    assert.equal((await f.done).status, status[reason])
-    assert.deepEqual(f.actions.map(a => a.combo), reason === 'settings' ? ['left'] : [])
-  })
+for (const profile of ['candidate', 'preview']) {
+  for (const reason of ['stop', 'takeover', 'settings']) {
+    test(profile + ' releases immediately on ' + reason, options, async t => {
+      const preview = profile === 'preview'
+      const f = await candidateTask(t, {}, { voiceCandidatePreview: preview })
+      const session = f.engine._sessionCtx
+      const at = Date.now()
+      assert.equal(await f.candidate(at, f.scope, 'current', preview ? profile : ''), true)
+      assert.equal(await f.adjust('resume', at), !preview)
+      f.tail.resolve('k left\ndone stale\n')
+      await f.tailFinished
+      if (reason === 'takeover') f.engine.native.emit('preempt', { reason: 'physical_keyboard_takeover' })
+      if (reason === 'stop') await f.engine.stop()
+      if (reason === 'settings') f.engine.updateConfig(preview ? { voiceCandidatePreview: false } : { voiceEarlyGuard: false })
+      assert.equal(session.voiceCandidate, null)
+      assert.equal(await f.adjust('end', at), false)
+      assert.equal(await f.candidate(), false)
+      const status = { stop: 'stopped', takeover: 'paused_takeover', settings: 'completed' }
+      assert.equal((await f.done).status, status[reason])
+      assert.deepEqual(f.actions.map(a => a.combo), reason === 'settings' ? ['left'] : [])
+    })
+  }
 }
 
 for (const prefix of ['g old target\n', 'z 10 20 old\n']) {

@@ -9,6 +9,10 @@ import { endpoint } from './voice-vad-fixture.mjs'
 import { mixBackground } from './voice-background.mjs'
 
 const backgroundNoise = process.argv.includes('--background')
+const preview = process.argv.includes('--preview')
+const replyArg = process.argv.find(arg => arg.startsWith('--reply-delay='))
+if (replyArg) assert.match(replyArg, /^--reply-delay=([0-9]|[1-9][0-9]|1[0-9]{2})$/, 'Reply delay must be 0–199 ms')
+const replyDelay = replyArg ? Number(replyArg.split('=')[1]) : 70
 
 export async function speechHandoff(createDesktop, modelDirectory) {
   const phase = process.argv.find(arg => arg.startsWith('--speech-offset='))
@@ -49,6 +53,7 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     native: desktop, platform: 'win32',
     config: { mode: 'external', voiceMicroTurn: true, voiceInputHold: true, voiceOnsetHold: true,
       voiceEarlyGuard: true, voiceSplitOnset: true, voiceFastDirection: true, voiceFastStop: true,
+      voiceCandidatePreview: preview,
       maxSteps: 3, prewarmOnLoad: false, showOverlayHud: false, verifyBeforeDone: false },
     voiceInterpretImpl: async () => JSON.stringify({ intent: 'ignore' }),
     async streamImpl({ turns, onTextDelta }) {
@@ -89,7 +94,7 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     const run = await engine.start('Fill the left field with obsolete.')
     await Promise.race([ready.promise, run.promise.then(() => { throw new Error('No first frame') })])
     const snapshot = engine.getSnapshot()
-    let cut, candidateAt
+    let cut, candidateAt, previewAt, previewReceived, candidateReceived, previewAccepted, candidateAccepted
     await endpoint(source, snapshot, async () => ({ status: 200, body: { ok: true, held: true } }),
       false, { onCandidate(url, end) { cut ??= end * 2 } })
     assert.ok(cut > 0 && cut < source.length)
@@ -100,17 +105,30 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     cut += offset * 32
     const send = async url => {
       await delay(40)
-      return server.post(url, Buffer.alloc(0))
+      const isPreview = url.includes('/voice/candidate?profile=preview&')
+      const isCandidate = url.includes('/voice/candidate?') && !isPreview
+      const firstPreview = isPreview && previewReceived == null
+      const firstCandidate = isCandidate && candidateReceived == null
+      if (firstPreview) previewReceived = elapsed()
+      if (firstCandidate) candidateReceived = elapsed()
+      const response = await server.post(url, Buffer.alloc(0))
+      if (firstPreview) previewAccepted = response.body.deferred
+      if (firstCandidate) candidateAccepted = response.body.deferred
+      return response
     }
     start = performance.now()
     // Keep the stale reply fixed relative to the splice when the frame
     // boundaries move. A missed candidate must not suppress that reply.
-    timer = setTimeout(obsolete.resolve, cut / 32 + 70)
+    timer = setTimeout(obsolete.resolve, cut / 32 + replyDelay)
     let onsetAt
     const upload = await endpoint(pcm, snapshot, url => {
       onsetAt ??= elapsed()
       return send(url)
     }, true, {
+      onPreview(url) {
+        previewAt ??= elapsed()
+        return send(url)
+      },
       onCandidate(url) {
         candidateAt ??= elapsed()
         return send(url)
@@ -158,7 +176,9 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     return { phrase, gap, offset, backgroundNoise, uploaded: !!upload, joined, transcript, route: body.routeMode, intent: body.intent,
       status: result.status, passed, actionCorrect, routeCorrect, staleAction, staleWrite,
       preemptReason: result.preemptReason, focused: state.focused, otherFocused: background.focused,
-      candidateAt, oldReply, onsetAt, prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations, focus: state.focus,
+      preview, previewAt, previewReceived, previewAccepted, candidateAt, candidateReceived, candidateAccepted,
+      replyDelay, oldReply, onsetAt,
+      prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations, focus: state.focus,
       values: state.values, inputs: state.inputEvents, otherInputs: background.inputEvents, actions: desktop.dispatches,
       scope: 'Huihui, offline SenseVoice, scripted ignore and visual decisions, isolated Chrome. Times in ms from PCM start.' }
   } finally {

@@ -19,6 +19,7 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
   const speech = Promise.withResolvers(), recognizing = Promise.withResolvers()
   const http = voiceServer(engine, () => { recognizing.resolve(); return speech.promise })
   const listeners = [], requests = [], buttons = new Map()
+  const changes = []
   const audio = { connect() {}, disconnect() {} }
   const host = {
     get firstChild() { return !!this.innerHTML },
@@ -54,6 +55,12 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
       close() {}
     },
     async fetch(path, options) {
+      if (path.endsWith('/config')) {
+        const patch = JSON.parse(options.body)
+        changes.push(patch)
+        engine.updateConfig(patch)
+        return { ok: true, json: async () => ({ ok: true }) }
+      }
       if (path.endsWith('/status')) return { json: async () => ({ ok: true, nativePet, snapshot: engine.getSnapshot() }) }
       if (path.endsWith('/pet/sync')) {
         const body = JSON.parse(options.body)
@@ -70,10 +77,13 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
   }
   vm.runInNewContext(source, sandbox)
   const states = [], cleanup = []
-  let first = true, idx = 0, flush
+  let first = true, idx = 0, flush, advanced, preview
   const react = {
     createElement(tag, props, ...children) {
       if (tag === 'button' && children[0] === '说完了') flush = props.onClick
+      if (tag === 'button' && children[0] === '高级参数/外部端点 ▼') advanced = props.onClick
+      if (tag === 'input' && props?.type === 'checkbox') return props
+      if (tag === 'label' && children[1]?.startsWith?.('提前一帧等待插话')) preview = children[0]
       return children.flat(Infinity).join(' ')
     },
     useCallback: fn => fn, useRef: () => ({}),
@@ -88,6 +98,7 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
   const render = () => {
     idx = 0
     flush = undefined
+    preview = undefined
     const output = ui.SkydiveConsoleSection()
     first = false
     return output
@@ -117,11 +128,31 @@ async function setup(t, { offline = false, nativePet = false } = {}) {
   assert.match(requests[0], /\/voice\/onset/)
   if (!nativePet) engine.updatePetUi({ speaking: true, listening: true })
   return { ...f, speech, recognizing: recognizing.promise, post: http.post, publish, frame,
+    changes, advanced: () => advanced(), preview: () => { render(); return preview },
     expire: () => deadline?.(),
     displays: () => [host.innerHTML, render(), Object.values(engine._buildDesktopPetPayload()).join(' ')],
     flush: surface => surface === 'pet' ? buttons.get('#sd-pet-flushclick') : flush,
     host, requests, done: run.promise }
 }
+
+test('preview setting follows the early guard, saves just its flag and is disabled with Dexter', async t => {
+  const f = await setup(t)
+  f.advanced()
+  assert.equal(f.preview(), undefined)
+  f.engine.updateConfig({ voiceEarlyGuard: true })
+  f.publish(f.engine.getSnapshot())
+  const input = f.preview()
+  assert.equal(input.checked, false)
+  assert.equal(input.disabled, false)
+  await input.onChange({ target: { checked: true } })
+  await tick()
+  assert.deepEqual(f.changes, [{ voiceCandidatePreview: true }])
+  assert.equal(f.preview().checked, true)
+  assert.equal(f.engine.getSnapshot().voiceCandidatePreviewEnabled, false)
+  f.engine.updateConfig({ dexterEnabled: true })
+  f.publish(f.engine.getSnapshot())
+  assert.equal(f.preview().disabled, true)
+})
 
 for (const nativePet of [false, true]) {
   for (const offline of [false, true]) {
