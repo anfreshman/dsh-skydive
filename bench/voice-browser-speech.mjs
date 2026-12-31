@@ -6,6 +6,9 @@ import { SkydiveEngine } from '../lib/engine.js'
 import { createSpeechWorkers } from './voice-offline-worker.mjs'
 import { voiceServer } from './voice-upload-fixture.mjs'
 import { endpoint } from './voice-vad-fixture.mjs'
+import { mixBackground } from './voice-background.mjs'
+
+const backgroundNoise = process.argv.includes('--background')
 
 export async function speechHandoff(createDesktop, modelDirectory) {
   const phase = process.argv.find(arg => arg.startsWith('--speech-offset='))
@@ -90,7 +93,10 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     await endpoint(source, snapshot, async () => ({ status: 200, body: { ok: true, held: true } }),
       false, { onCandidate(url, end) { cut ??= end * 2 } })
     assert.ok(cut > 0 && cut < source.length)
-    const pcm = Buffer.concat([Buffer.alloc(offset * 32), source.subarray(0, cut), Buffer.alloc(gap * 32), source.subarray(cut)])
+    // Same clean splice and seeded noise as the virtual frame sweep.
+    const interrupted = Buffer.concat([source.subarray(0, cut), Buffer.alloc(gap * 32), source.subarray(cut)])
+    if (backgroundNoise) mixBackground(interrupted)
+    const pcm = Buffer.concat([Buffer.alloc(offset * 32), interrupted])
     cut += offset * 32
     const send = async url => {
       await delay(40)
@@ -149,7 +155,7 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
       ? (raw === phrase && body.routeMode === 'exact_voice_direction') ||
         (joined && raw === '改' + phrase && body.routeMode === 'joined_voice_direction')
       : body.routeMode === strictRoute && (phrase !== '停止任务' || raw === phrase))
-    return { phrase, gap, offset, uploaded: !!upload, joined, transcript, route: body.routeMode, intent: body.intent,
+    return { phrase, gap, offset, backgroundNoise, uploaded: !!upload, joined, transcript, route: body.routeMode, intent: body.intent,
       status: result.status, passed, actionCorrect, routeCorrect, staleAction, staleWrite,
       preemptReason: result.preemptReason, focused: state.focused, otherFocused: background.focused,
       candidateAt, oldReply, onsetAt, prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations, focus: state.focus,

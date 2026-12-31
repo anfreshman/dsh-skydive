@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { createSpeechWorkers } from './voice-offline-worker.mjs'
 import { endpoint } from './voice-vad-fixture.mjs'
+import { mixBackground } from './voice-background.mjs'
 
 const snapshot = { config: { voiceEarlyGuard: true }, voiceOnsetScope: 'phase',
   voiceCandidateVersion: 2, voiceSplitOnsetEnabled: true }
@@ -14,16 +15,6 @@ const phrases = extra
   ? ['改到上边', '改到下边', '停止操作', '你好', '嗯嗯', '改到左边吗', '不要停止任务',
     '停止操作了吗', '改改到右边吗', '改改到左边不对改到上边']
   : ['改到上边还是下边', '改到左边不对改到右边', '改到左边', '改到右边', '停止任务', '不要改到右边']
-// Mix the same low stationary background into every phase of an utterance.
-// The splice remains anchored to the original clean recording.
-function mixBackground(pcm) {
-  let seed = 317
-  for (let i = 0; i < pcm.length; i += 2) {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-    const sample = pcm.readInt16LE(i) + Math.round((seed / 2 ** 32 - 0.5) * 340)
-    pcm.writeInt16LE(Math.max(-32768, Math.min(32767, sample)), i)
-  }
-}
 const rows = []
 const { windows } = createSpeechWorkers()
 try {

@@ -506,7 +506,7 @@ function offsetBurst(gains, offset, harmonics = [3, 5, 7, 11, 13, 17, 19, 23]) {
   return pcm
 }
 
-for (const mode of ['fifth frame', 'sixth frame', 'deadline', 'expired', 'disabled', 'weak prefix',
+for (const mode of ['fifth frame', 'sixth frame', 'one ms edge', 'no edge', 'deadline', 'expired', 'disabled', 'weak prefix',
   'weak return', 'second gap', 'long gap', 'stationary two-tone', 'loud tail']) {
   test('off-grid split onset: ' + mode, async () => {
     const f = await fixture(false, 'active', null, {
@@ -515,7 +515,8 @@ for (const mode of ['fifth frame', 'sixth frame', 'deadline', 'expired', 'disabl
     const prefix = offsetBurst([mode === 'weak prefix' ? 400 : 650, 2300], 160)
     const gap = mode === 'long gap' ? 13 : 12
     const late = mode === 'sixth frame' || mode === 'loud tail'
-    let returning = offsetBurst([3300, 2400, 1650, mode === 'weak return' ? 480 : 1050], 128)
+    const offset = mode === 'one ms edge' ? 16 : mode === 'no edge' ? 0 : 128
+    let returning = offsetBurst([3300, 2400, 1650, mode === 'weak return' ? 480 : 1050], offset)
     if (late) {
       // Only the final pair has a common pitch, after three declining noise frames.
       returning = offsetBurst([0, 0, 0, 1050, mode === 'loud tail' ? 900 : 390], 160)
@@ -537,7 +538,7 @@ for (const mode of ['fifth frame', 'sixth frame', 'deadline', 'expired', 'disabl
       if (i === 1280 && mode === 'expired') f.advance(81)
       f.feed(returning.subarray(i, i + 320), 1)
     }
-    const joined = ['fifth frame', 'sixth frame', 'deadline'].includes(mode)
+    const joined = ['fifth frame', 'sixth frame', 'one ms edge', 'deadline'].includes(mode)
     assert.equal(f.voice.getState().speaking, joined)
     assert.equal(f.voice.flushNow(), joined)
     if (!joined) {
