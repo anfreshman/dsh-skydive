@@ -668,6 +668,38 @@ for (const mode of ['fifth frame', 'sixth frame', 'one ms edge', 'no edge', 'dea
   })
 }
 
+for (const mode of ['200 ms', '240 ms', 'no pitch', 'slow fade', 'loud tail', 'expired']) {
+  test('late pitch across an 11 ms frame boundary: ' + mode, async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    f.speak(3)
+    const gap = mode === '200 ms' ? 10 : 12
+    f.pause(gap)
+    // The vowel settles at the start of capture frame four. Realigning
+    // the attack leaves only 9 ms of tail after the fourth aligned frame.
+    const pcm = offsetBurst([0, 0, 0, 1050, mode === 'loud tail' ? 900 : 410], 176)
+    for (const [i, gain] of [2, 1.5, 1].entries()) {
+      pcm.set(noiseFrame().map(x => x * gain), 176 + i * 320)
+    }
+    if (mode !== 'no pitch') {
+      const vowel = offsetBurst([mode === 'slow fade' ? 1880 : 2300], 0)
+      pcm.set(vowel.subarray(144, 320), 3 * 320)
+    }
+    for (let i = 0; i < 5; i++) {
+      assert.equal(f.voice.getState().speaking, false)
+      if (i === 4 && mode === 'expired') f.advance(61)
+      f.feed(pcm.subarray(i * 320, (i + 1) * 320), 1)
+    }
+    const joined = mode.endsWith(' ms')
+    assert.equal(f.voice.flushNow(), joined)
+    if (joined) {
+      const wav = f.calls.at(-1)
+      assert.equal(wav.joined, '1')
+      utterance(wav, f.calls.at(-2).turn, 3 + gap + 5)
+      assert.deepEqual(Buffer.from(wav.body).subarray(-5 * 640), Buffer.from(pcm.buffer, 0, 5 * 640))
+    } else assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
+  })
+}
+
 for (const offset of [2, 10, 18]) {
   test('fading dual tones at ' + offset + ' ms cannot join through early or aligned onset', async () => {
     for (const harmonics of [[5, 13], [4, 12]]) {
