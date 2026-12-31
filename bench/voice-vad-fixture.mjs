@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
+import vm from 'node:vm'
+
+const client = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
+const voiceSource = client.slice(client.indexOf('function encodePcm16Wav('), client.indexOf('const STATUS_META ='))
+  .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
+
+// Simulated 20 ms frames use the real client VAD, pre-roll and encoder.
+export async function endpoint(pcm, snapshot, onStart, paced = false) {
+  const uploads = []
+  const node = { connect() {}, disconnect() {} }
+  const sandbox = {
+    API: '/skydive',
+    setTimeout, clearTimeout,
+    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
+    window: { AudioContext: class {
+      createMediaStreamSource() { return node }
+      createScriptProcessor() { return node }
+      close() {}
+    } },
+    async fetch(path, options) {
+      if (path.includes('/voice/onset?')) await onStart(path)
+      if (path.includes('/voice/utterance')) uploads.push({ wav: Buffer.from(options.body), path })
+      return { ok: true, json: async () => ({ ok: true, intent: 'ignore' }) }
+    },
+  }
+  const voice = vm.runInNewContext(voiceSource + '\nvoiceController', sandbox)
+  voice.setVoiceSnapshot(snapshot)
+  assert.equal((await voice.start()).ok, true)
+  const samples = new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length / 2)
+  const start = performance.now()
+  for (let i = -24 * 320; i < samples.length + 32 * 320; i += 320) {
+    if (paced && i >= 0) await delay(Math.max(0, start + (i / 320 + 1) * 20 - performance.now()))
+    const frame = new Int16Array(320)
+    if (i >= 0) frame.set(samples.subarray(i, i + 320))
+    sandbox.feed(frame)
+    if (paced && uploads.length) break
+  }
+  voice.stop()
+  assert.equal(uploads.length, 1, 'Expected a single client VAD segment')
+  return uploads[0]
+}

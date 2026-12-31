@@ -1,7 +1,7 @@
 /**
  * Two isolated Chrome tabs, real browser focus/input/JPEG, modeled OS window
  * enumeration, activation delay and screen diff, scripted model. No native input.
- * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn|--voice-direction|--voice-input-hold] [chrome-or-edge-executable]
+ * Run: node bench/checkpoint-window-handoff.mjs [--takeover|--wait-takeover|--voice-micro-turn|--voice-direction|--voice-input-hold|--voice-onset-hold] [chrome-or-edge-executable]
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -12,15 +12,17 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { SkydiveEngine } from '../lib/engine.js'
-import { postVoice } from './voice-upload-fixture.mjs'
+import { postVoice, voiceServer } from './voice-upload-fixture.mjs'
+import { endpoint } from './voice-vad-fixture.mjs'
 
 const takeover = process.argv.includes('--takeover')
 const waitTakeover = process.argv.includes('--wait-takeover')
 const voiceMicro = process.argv.includes('--voice-micro-turn')
 const directionRace = process.argv.includes('--voice-direction')
 const inputRace = process.argv.includes('--voice-input-hold')
-const voiceRace = directionRace || inputRace
-assert.ok([takeover, waitTakeover, voiceMicro, directionRace, inputRace].filter(Boolean).length <= 1, 'Choose a single experiment')
+const onsetRace = process.argv.includes('--voice-onset-hold')
+const voiceRace = directionRace || inputRace || onsetRace
+assert.ok([takeover, waitTakeover, voiceMicro, directionRace, inputRace, onsetRace].filter(Boolean).length <= 1, 'Choose a single experiment')
 const browser = [process.argv.slice(2).find(arg => !arg.startsWith('--')),
   join(process.env.ProgramFiles || 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
@@ -412,12 +414,17 @@ async function checkTakeover(request, ackDelayMs, modelTailDelayMs, trial, inter
   }
 }
 
+// 25 voiced frames followed by the real client's 24-frame hangover.
+// Let the filter settle before the first silent frame.
+const tone = Buffer.from(Int16Array.from({ length: 25 * 320 },
+  (_, i) => i % 320 < 240 ? 6000 * Math.sin(i * Math.PI / 16) : 0).buffer)
+
 // Isolated Chrome integration for the voiceMicroTurn experiment. The first
 // scripted model reply is held before any action, then a deterministic voice
 // steer asks for the right field. With the experiment enabled the engine must
 // abandon that reply and capture a fresh frame. The browser itself is real,
 // while voice recognition and model output remain scripted.
-async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false) {
+async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued = false, fault = '') {
   // In the direction race both arms use micro-turns. Only the local
   // interpretation of a finalized direction differs between them.
   let semanticCalls = 0
@@ -427,9 +434,10 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
   const firstStream = Promise.withResolvers()
   const oldTail = Promise.withResolvers()
   const lateReply = Promise.withResolvers()
+  const finishStream = Promise.withResolvers()
   const frames = []
   const marks = {}
-  let engine, timer, tailTimer
+  let engine, timer, tailTimer, server
   const run = async () => {
     await desktop.initialize(trial)
     const [source, destination] = desktop.pages
@@ -464,13 +472,14 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
         if (desktop.active === destination && last.id === 'code' && last.value === 'cedar') {
           marks.corrected ??= acknowledgedAt
         }
+        if (last.id === 'note') marks.staleWrite ??= acknowledgedAt
       }
       return result
     }
     engine = new SkydiveEngine({}, {
       native: desktop, platform: 'win32',
-      config: { mode: 'external', voiceMicroTurn: voiceRace || enabled, voiceFastDirection: inputRace || (directionRace && enabled),
-        voiceInputHold: inputRace && enabled,
+      config: { mode: 'external', voiceMicroTurn: voiceRace || enabled, voiceFastDirection: onsetRace || inputRace || (directionRace && enabled),
+        voiceInputHold: onsetRace || (inputRace && enabled), voiceOnsetHold: onsetRace && enabled,
         maxActionsPerStep: 4, maxSteps: 4, showOverlayHud: false, prewarmOnLoad: false,
         verifyBeforeDone: false, postActionSettleMs: 20, maxSettleWaitMs: 100, clickToTypeSettleMs: 0 },
       async voiceInterpretImpl() {
@@ -492,7 +501,11 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
           // escape detection just because it leaves no DOM focus/input event.
           onTextDelta(`c ${note.x} ${note.y} `)
           await Promise.resolve()
-          onTextDelta('\nt cedar\ndone left\n')
+          onTextDelta('\nt cedar\n')
+          // Keep the original run alive through upload even if the field
+          // was already written. Neither arm may start a second task.
+          if (onsetRace) await finishStream.promise
+          onTextDelta('done left\n')
           lateReply.resolve()
         } else {
           marks.freshReply = performance.now()
@@ -515,15 +528,47 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     await desktop.evaluate(destination, "document.getElementById('code').style.top = '280px'")
     marks.start = performance.now()
     if (voiceRace) tailTimer = setTimeout(() => oldTail.resolve(), modelTailDelayMs)
-    const voice = inputRace ? (await postVoice(engine, async () => {
+    const transcribe = async () => {
       marks.asrStart = performance.now()
+      finishStream.resolve()
       await sleep(220)
       marks.asrEnd = performance.now()
       return '改到右边'
-    })).body : await engine.handleVoiceText('改到右边')
+    }
+    let voice
+    if (onsetRace) {
+      server = voiceServer(engine, transcribe)
+      let onset
+      const attempts = []
+      const { path, wav } = await endpoint(tone, engine.getSnapshot(), url => {
+        attempts.push(url)
+        marks.onset ??= performance.now()
+        if (attempts.length === 1 && fault === 'lost') throw new Error('First notification lost')
+        if (attempts.length === 1 && fault === 'stalled') return new Promise(() => {})
+        marks.delivered = performance.now()
+        onset = server.post(url)
+        return onset
+      }, true)
+      assert.equal(Boolean(onset), enabled)
+      if (enabled) assert.equal((await onset).body.held, true)
+      marks.attempts = attempts.length
+      assert.equal(marks.attempts, fault ? 2 : Number(enabled))
+      for (const url of attempts) assert.equal(url.replace('/onset', '/utterance'), path)
+      assert.equal(engine.getSnapshot().voiceInputPending, enabled)
+      assert.equal(engine.getSnapshot().runId, started.runId)
+      assert.equal(engine.getSnapshot().status, 'running')
+      marks.upload = performance.now()
+      voice = (await server.post(path, wav)).body
+      assert.equal(voice.intent, 'steer')
+      assert.equal(voice.snapshot.runId, started.runId)
+      assert.ok(marks.oldReply < marks.upload)
+      assert.ok((marks.oldReply - marks.start < 500) === (modelTailDelayMs < 500))
+      if (enabled) assert.ok(marks.delivered < marks.oldReply)
+      else assert.ok(marks.staleWrite < marks.upload)
+    } else voice = inputRace ? (await postVoice(engine, transcribe)).body : await engine.handleVoiceText('改到右边')
     if (voiceRace) {
-      assert.equal(semanticCalls, inputRace || enabled ? 0 : 1)
-      if (enabled) {
+      assert.equal(semanticCalls, directionRace && !enabled ? 1 : 0)
+      if (onsetRace || enabled) {
         assert.equal(voice.routeMode, 'exact_voice_direction')
         assert.equal(oldSignal.aborted, true)
       }
@@ -550,7 +595,7 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       { kind: 'click', id, focus: id },
       { kind: 'input', id, focus: id, value: 'cedar' },
     ]
-    if (voiceRace) {
+    if (directionRace || inputRace) {
       const elapsed = time => time == null ? null : +(time - marks.start).toFixed(1)
       if (inputRace && enabled) assert.ok(marks.freshReply >= marks.asrEnd)
       assert.equal(a.focused, false)
@@ -617,10 +662,20 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     else assert.ok(marks.start <= marks.oldReply)
     if (enabled && modelTailDelayMs === 900) assert.ok(marks.complete < marks.oldReply)
     else assert.ok(marks.oldReply <= marks.freshReply)
-    const elapsed = time => +(time - marks.start).toFixed(1)
+    if (onsetRace) {
+      assert.ok(marks.upload <= marks.asrStart && marks.asrEnd <= marks.freshReply)
+      assert.equal(marks.staleWrite === undefined, enabled)
+      assert.ok(desktop.dispatches.every(d => d.target === 'destination'))
+    }
+    const elapsed = time => time == null ? null : +(time - marks.start).toFixed(1)
     return {
       trial, enabled, modelTailDelayMs, status: result.status, frames, captures: desktop.captures,
-      phase: queued ? 'click-awaiting-ack' : 'before-reply', dispatches: desktop.dispatches,
+      phase: onsetRace ? (modelTailDelayMs < 500 ? 'speaking' : 'hangover')
+        : queued ? 'click-awaiting-ack' : 'before-reply', dispatches: desktop.dispatches,
+      ...(onsetRace && { fault, attempts: marks.attempts, deliveredMs: elapsed(marks.delivered),
+        onsetMs: elapsed(marks.onset), uploadMs: elapsed(marks.upload),
+        staleWriteMs: elapsed(marks.staleWrite), asrStartMs: elapsed(marks.asrStart), asrEndMs: elapsed(marks.asrEnd),
+        uploadToWriteMs: +(marks.corrected - marks.upload).toFixed(1), focus: b.focus, voiceIntent: voice.intent }),
       ...(queued ? { clickMs: elapsed(marks.clicked), ackMs: elapsed(marks.ack) } : {}),
       staleWrites: b.inputEvents.filter(event => event.id === 'note').length,
       correctedWrites: b.inputEvents.filter(event => event.id === 'code').length,
@@ -628,7 +683,9 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
       freshReplyMs: elapsed(marks.freshReply), completedMs: elapsed(marks.complete),
       hashScope: 'modeled tab and field values only; excludes layout and pixels',
       values: b.values, inputEvents: b.inputEvents, interactions: events,
-      isolation: 'headless Chrome real JPEG/focus/input with scripted voice intent and model',
+      isolation: onsetRace
+        ? 'headless Chrome real JPEG/focus/input, timed from 500ms PCM tone start, actual client VAD, scripted ASR and model'
+        : 'headless Chrome real JPEG/focus/input with scripted voice intent and model',
     }
   }
   try {
@@ -641,6 +698,8 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
     clearTimeout(tailTimer)
     acknowledge.resolve()
     oldTail.resolve()
+    finishStream.resolve()
+    server?.dispose()
     await engine?.dispose()
     await desktop.close()
   }
@@ -652,9 +711,14 @@ try {
   const rows = []
   for (let trial = 1; trial <= 3; trial++) {
     if (voiceRace) {
-      for (const delayMs of [50, 400]) {
+      for (const delayMs of onsetRace ? [250, 690, 880] : [50, 400]) {
         for (const enabled of trial % 2 ? [false, true] : [true, false]) {
           rows.push(await checkVoiceMicro(connection.request, enabled, trial, delayMs))
+        }
+      }
+      if (onsetRace) {
+        for (const fault of ['lost', 'stalled']) {
+          rows.push(await checkVoiceMicro(connection.request, true, trial, 350, false, fault))
         }
       }
       continue

@@ -15,12 +15,19 @@ const encoder = fragment('function encodePcm16Wav(', 'function downsampleTo16k('
 const controller = fragment('const voiceController = (() => {', 'const STATUS_META =')
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
-async function fixture(enabled, scope = '') {
+async function fixture(enabled, scope = '', respond) {
   const calls = []
+  const timers = new Set()
   const node = { connect() {}, disconnect() {} }
   const stream = { getTracks: () => [] }
   const sandbox = {
     API: '/skydive',
+    setTimeout(fn, ms) {
+      assert.equal(ms, 80)
+      timers.add(fn)
+      return fn
+    },
+    clearTimeout(fn) { timers.delete(fn) },
     navigator: { mediaDevices: { getUserMedia: async () => stream } },
     window: {
       crypto: globalThis.crypto,
@@ -38,6 +45,7 @@ async function fixture(enabled, scope = '') {
         turn: url.searchParams.get('turn'), body: options.body,
         scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
       })
+      if (respond && url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) return respond(calls.length)
       return { ok: true, json: async () => ({ ok: true, warmed: true, intent: 'ignore' }) }
     },
   }
@@ -53,7 +61,13 @@ async function fixture(enabled, scope = '') {
   pause(24)
   speak(12)
   assert.equal(voice.getState().speaking, true)
-  return { calls, voice, pause, speak }
+  const expire = () => {
+    for (const fn of [...timers]) {
+      timers.delete(fn)
+      fn()
+    }
+  }
+  return { calls, voice, pause, speak, expire }
 }
 
 function warmup(call, phase, turn = call.turn) {
@@ -96,6 +110,41 @@ test('speech onset spans mid-sentence silence and retains original scope until u
   assert.equal(calls[1].scope, 'first_run')
   utterance(calls[1], calls[0].turn, phraseFrames + 17 + 8 + 24)
 })
+
+for (const fault of ['lost', 'stalled', 'server error']) {
+  test('retry ' + fault + ' onset only once, preserving the exact recording', async () => {
+    const { calls, pause, expire } = await fixture(false, 'active', () => {
+      if (fault === 'lost') throw new Error('transport offline')
+      if (fault === 'stalled') return new Promise(() => {})
+      return { ok: false, status: 503 }
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, fault === 'stalled' ? 1 : 2)
+    expire()
+    expire()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], calls[0])
+    pause(24)
+    assert.equal(calls.length, 3)
+    utterance(calls[2], calls[0].turn, phraseFrames + 24)
+  })
+}
+
+for (const end of ['ack', 'stop', 'upload', 'scope change']) {
+  test('no late onset retry after ' + end, async () => {
+    const response = Promise.withResolvers()
+    const { calls, voice, expire } = await fixture(false, 'active', () => response.promise)
+    if (end === 'stop') voice.stop()
+    if (end === 'upload') voice.flushNow()
+    if (end === 'scope change') voice.setVoiceSnapshot({ voiceOnsetScope: 'next' })
+    if (end === 'ack') response.resolve({ ok: true })
+    else response.reject(new Error('delayed failure'))
+    await new Promise(resolve => setImmediate(resolve))
+    expire()
+    assert.equal(calls.filter(c => c.path.endsWith('/onset') && !c.cancel).length, 1)
+  })
+}
 
 test('stopping during speech cancels only the current recording', async () => {
   const { calls, voice } = await fixture(false, 'active')

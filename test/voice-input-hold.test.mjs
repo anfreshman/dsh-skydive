@@ -141,6 +141,42 @@ test('out-of-order WAV and cancellation never leave an orphaned recording', opti
   assert.deepEqual(f.actions.map(a => a.combo), ['up'])
 })
 
+for (const [scenario, earlier, later, expectedIntent, key] of [
+  ['late onset', '改到左边', '改到上边', 'stale_voice', 'up'],
+  ['missing onset', '改到左边', '改到上边', 'stale_voice', 'up'],
+  ['late stop', '停止任务', '改到上边', 'stop', null],
+  ['later noise', '改到左边', '', 'steer', 'left'],
+  ['older retarget', '更换任务', '改到上边', 'stale_voice', 'up'],
+]) {
+  test('recording order survives ' + scenario, options, async t => {
+    const f = setup(t)
+    f.engine.updateConfig({ voiceOnsetHold: true })
+    f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'retarget', newGoal: '更换任务' })
+    f.engine.planLlmImpl = async () => '[]'
+    f.engine.native.releaseInputs = async () => ({ ok: true })
+    const texts = [later, earlier]
+    const { post, dispose } = voiceServer(f.engine, async () => texts.shift())
+    t.after(dispose)
+    const run = await f.engine.start('选择右边')
+    await f.ready
+    const scope = f.engine.getSnapshot().voiceOnsetScope
+    const now = Date.now()
+    const a = onsetUrl('v2_' + (now - 1200) + '_first', scope)
+    const b = onsetUrl('v2_' + now + '_second', scope)
+    assert.equal((await post(b)).body.held, true)
+    if (scenario !== 'missing onset') assert.equal((await post(a)).body.held, true)
+    f.tail.resolve('k enter\ndone obsolete\n')
+    const newer = await post(b.replace('/onset', '/utterance'))
+    if (later) assert.equal(newer.body.intent, 'steer')
+    const older = await post(a.replace('/onset', '/utterance'))
+    assert.equal(older.body.intent, expectedIntent)
+    assert.equal(texts.length, 0)
+    assert.equal((await run.promise).status, key ? 'completed' : 'stopped')
+    assert.deepEqual(f.actions.map(a => a.combo), key ? [key] : [])
+    assert.doesNotMatch(f.calls.at(-1).turns[0].text, /LIVE_USER_VOICE.*改到左边.*改到上边|LIVE_USER_VOICE.*改到上边.*改到左边/)
+  })
+}
+
 for (const legacy of ['disabled', 'no micro-turn', 'invalid PCM']) {
   test('voice hold skips ' + legacy, options, async t => {
     const f = setup(t, { enabled: legacy !== 'no micro-turn' })
