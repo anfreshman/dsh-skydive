@@ -11,6 +11,9 @@ import { scoreSpeechTrial } from './voice-speech-score.mjs'
 
 const backgroundNoise = process.argv.includes('--background')
 const preview = process.argv.includes('--preview')
+const dropPreview = process.argv.includes('--drop-preview')
+const manualPress = process.argv.includes('--manual-press')
+if (dropPreview) assert.ok(preview, 'Use --preview with --drop-preview')
 const confirmDirection = process.argv.includes('--confirm-direction')
 const replyArg = process.argv.find(arg => arg.startsWith('--reply-delay='))
 if (replyArg) assert.match(replyArg, /^--reply-delay=([0-9]|[1-9][0-9]|1[0-9]{2})$/, 'Reply delay must be 0–199 ms')
@@ -112,6 +115,8 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     await Promise.race([ready.promise, run.promise.then(() => { throw new Error('No first frame') })])
     const snapshot = engine.getSnapshot()
     let cut, candidateAt, previewAt, previewReceived, candidateReceived, previewAccepted, candidateAccepted
+    let controller, pressAt, pressHeldAt, pressTurn, pressConfirmedAt
+    let dropped = 0
     await endpoint(source, snapshot, async () => ({ status: 200, body: { ok: true, held: true } }),
       false, { onCandidate(url, end) { cut ??= end * 2 } })
     assert.ok(cut > 0 && cut < source.length)
@@ -138,12 +143,31 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     // boundaries move. A missed candidate must not suppress that reply.
     timer = setTimeout(obsolete.resolve, cut / 32 + replyDelay)
     let onsetAt
-    const upload = await endpoint(pcm, snapshot, url => {
-      onsetAt ??= elapsed()
-      return send(url)
+    const upload = await endpoint(pcm, snapshot, async url => {
+      if (!manualPress) onsetAt ??= elapsed()
+      const response = await send(url)
+      if (manualPress && response.body.held) {
+        pressHeldAt = elapsed()
+        const held = engine.getSnapshot()
+        controller.setVoiceSnapshot(held)
+        if (held.voiceInputPending && held.voicePressTurn === pressTurn) pressConfirmedAt = elapsed()
+      }
+      return response
     }, true, {
+      beforeSpeech(voice) {
+        if (!manualPress) return
+        controller = voice
+        pressAt = elapsed()
+        assert.equal(voice.pressToSteer(), true)
+        pressTurn = voice.getState().pressTurn
+        assert.match(pressTurn, /^v2_\d{13}_press-/)
+      },
+      // Keep the historical oldReply < onsetAt check tied to actual
+      // speech detection. Count the earlier button press separately.
+      onSpeaking() { onsetAt ??= elapsed() },
       onPreview(url) {
         previewAt ??= elapsed()
+        if (dropPreview) { dropped++; return }
         return send(url)
       },
       onCandidate(url) {
@@ -162,13 +186,17 @@ async function trial(desktop, offline, source, gap, phrase, index, offset) {
     } else finish.resolve()
     const result = await run.promise
     const [state, background] = await Promise.all([desktop.state(page), desktop.state(other)])
-    const joined = !!upload && new URL(upload.path, 'http://fixture.invalid').searchParams.get('joined') === '1'
+    const query = upload && new URL(upload.path, 'http://fixture.invalid').searchParams
+    const joined = query?.get('joined') === '1'
     const prefixRetained = !!upload && upload.wav.subarray(44).includes(pcm.subarray(cut - 1280, cut + gap * 32 + 4 * 640))
     assert.equal(actions.length, desktop.dispatches.length)
     const row = { phrase, gap, offset, backgroundNoise, uploaded: !!upload, joined, transcript, route: body.routeMode, intent: body.intent,
       status: result.status,
       preemptReason: result.preemptReason, focused: state.focused, otherFocused: background.focused,
-      preview, previewAt, previewReceived, previewAccepted, candidateAt, candidateReceived, candidateAccepted,
+      preview, dropPreview, dropped, previewAt, previewReceived, previewAccepted, candidateAt, candidateReceived, candidateAccepted,
+      manualPress, pressAt, pressHeldAt, pressConfirmedAt,
+      ...(manualPress && { pressReused: !!upload && query.get('turn') === pressTurn,
+        pressBeforeReply: pressConfirmedAt != null && pressConfirmedAt < oldReply }),
       replyDelay, oldReply, onsetAt,
       prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations: observations.slice(), focus: state.focus,
       values: state.values, inputs: state.inputEvents, otherInputs: background.inputEvents,

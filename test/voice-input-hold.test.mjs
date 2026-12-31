@@ -836,6 +836,133 @@ function syncRecording(post, turn, scope, cancel = false) {
   return post('/skydive/pet/sync', Buffer.from(JSON.stringify({ voiceOnset: { turn, scope, cancel } })))
 }
 
+for (const mode of ['joined', 'continuous', 'split disabled']) {
+  test('press keeps the manual direction fallback limited to split speech: ' + mode, options, async t => {
+    const f = await repeatTask(t, ['摆到右边。'], { voiceSplitOnset: mode !== 'split disabled' })
+    const path = f.path.replace('_repeat&', '_press-manual&')
+    assert.equal((await f.post(path)).body.held, true)
+    f.tail.resolve('k enter\ndone obsolete\n')
+    const url = path.replace('/onset', '/utterance') + (mode === 'continuous' ? '' : '&joined=1')
+    assert.equal((await f.post(url)).body.intent, 'soft_ignored')
+    const result = await f.done
+    assert.equal(result.status, 'paused_takeover')
+    assert.equal(Boolean(result.voiceDirectionScope), mode === 'joined')
+    assert.deepEqual(f.actions, [])
+  })
+}
+
+async function pressTask(t, texts, age = 100) {
+  const f = await repeatTask(t, texts, { voiceEarlyGuard: false, voiceSplitOnset: false })
+  const scope = f.engine.voiceOnsetScope(), id = 'v2_' + (Date.now() - age) + '_press-manual'
+  const url = onsetUrl(id, scope)
+  assert.equal(f.engine.getSnapshot().voicePressEnabled, true)
+  return { ...f, scope, id, url, wav: url.replace('/onset', '/utterance') }
+}
+
+for (const first of ['onset', 'sync', 'wav']) {
+  test('press before speaking accepts a long recording once via ' + first, options, async t => {
+    const started = Promise.withResolvers(), pending = Promise.withResolvers()
+    const f = await pressTask(t, () => { started.resolve(); return pending.promise }, 33_000)
+    if (first !== 'wav') {
+      const r = await (first === 'sync' ? syncRecording(f.post, f.id, f.scope) : f.post(f.url))
+      assert.equal(r.body.held, true)
+      assert.equal(f.engine.getSnapshot().voicePressTurn, f.id)
+    }
+    const reply = f.post(f.wav)
+    await started.promise
+    f.tail.resolve('k enter\ndone obsolete\n')
+    assert.equal(f.engine.getSnapshot().voicePressTurn, '')
+    assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+    await syncRecording(f.post, f.id, f.scope, true)
+    assert.equal((await f.post(f.wav)).body.intent, 'stale_voice')
+    assert.deepEqual(f.actions, [])
+    pending.resolve('改到上边')
+    assert.equal((await reply).body.intent, 'steer')
+    assert.equal((await f.done).status, 'completed')
+    assert.deepEqual(f.actions.map(a => [a.combo, a.expectedFrameGen]), [['up', 2]])
+    assert.equal(f.engine.getSnapshot().voicePressEnabled, false)
+  })
+}
+
+for (const scenario of ['cancel', 'cancel first', 'sync cancel first', 'invalid wav first', 'silence', 'ignore', 'clarify', 'echo', 'failure']) {
+  test('press leaves the task paused on ' + scenario, options, async t => {
+    const f = await pressTask(t, async () => {
+      if (scenario === 'failure') throw new Error('ASR offline')
+      return scenario === 'silence' ? '' : scenario === 'echo' ? '改到上边' : '你好'
+    })
+    if (scenario === 'echo') f.engine.recordSpokenReply('改到上边')
+    if (scenario === 'clarify') f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'clarify', reply: '哪里？' })
+    if (!scenario.endsWith('first')) assert.equal((await f.post(f.url)).body.held, true)
+    if (scenario.startsWith('sync')) await syncRecording(f.post, f.id, f.scope, true)
+    else if (scenario.startsWith('cancel')) await f.post(f.url + '&cancel=1')
+    else await f.post(f.wav, scenario.startsWith('invalid') ? Buffer.alloc(128) : undefined)
+    f.tail.resolve('k enter\ndone obsolete\n')
+    const result = await f.done
+    assert.equal(result.status, 'paused_takeover')
+    assert.equal(result.preemptReason, 'voice_input_failed')
+    assert.equal(result.voicePressTurn, '')
+    assert.equal((await f.post(f.wav)).body.intent, 'stale_voice')
+    assert.deepEqual(f.actions, [])
+  })
+}
+
+test('press expiry is measured from the original press and stale cancellations do nothing', options, async t => {
+  const f = await pressTask(t, [])
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  const id = 'v2_' + (at - 1000) + '_press-live'
+  await syncRecording(f.post, id, 'wrong', true)
+  await syncRecording(f.post, 'v2_' + (at - 36_000) + '_press-expired', f.scope, true)
+  assert.equal((await f.post(onsetUrl(id, f.scope))).body.held, true)
+  t.mock.timers.tick(34_999)
+  assert.equal(f.engine.getSnapshot().voicePressTurn, id)
+  t.mock.timers.tick(1)
+  t.mock.timers.reset()
+  f.tail.resolve('k enter\ndone obsolete\n')
+  assert.equal((await f.done).status, 'paused_takeover')
+  assert.deepEqual(f.actions, [])
+})
+
+test('a timed-out press aborts its own recognition while an outstanding stop still wins', options, async t => {
+  const started = Promise.withResolvers(), late = Promise.withResolvers()
+  let first = true
+  const f = await pressTask(t, (_, signal) => {
+    if (!first) return '停止任务'
+    first = false
+    started.resolve(signal)
+    return late.promise
+  })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const upload = f.post(f.wav)
+  const signal = await started.promise
+  assert.equal((await f.post(f.path)).body.held, true)
+  t.mock.timers.tick(8000)
+  t.mock.timers.reset()
+  assert.equal(signal.aborted, true)
+  assert.equal((await upload).body.intent, 'stale_voice')
+  assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+  late.resolve('改到上边')
+  f.tail.resolve('k enter\ndone obsolete\n')
+  assert.equal((await f.post(f.path.replace('/onset', '/utterance'))).body.intent, 'stop')
+  assert.equal((await f.done).status, 'stopped')
+  assert.deepEqual(f.actions, [])
+})
+
+for (const scenario of ['stop', 'older steer', 'newer steer']) {
+  test('press cancellation preserves ordering with a pending ' + scenario, options, async t => {
+    const f = await pressTask(t, [scenario === 'stop' ? '停止任务' : '改到上边'], scenario === 'newer steer' ? 500 : 0)
+    assert.equal((await f.post(f.url)).body.held, true)
+    assert.equal((await f.post(f.path)).body.held, true)
+    f.tail.resolve('k enter\ndone obsolete\n')
+    await syncRecording(f.post, f.id, f.scope, true)
+    assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+    await f.post(f.path.replace('/onset', '/utterance'))
+    const expected = { stop: 'stopped', 'older steer': 'paused_takeover', 'newer steer': 'completed' }
+    assert.equal((await f.done).status, expected[scenario])
+    assert.deepEqual(f.actions.map(a => a.combo), scenario === 'newer steer' ? ['up'] : [])
+  })
+}
+
 for (const first of ['onset', 'sync']) {
   test(first + ' arriving first creates exactly one hold, late copies cannot restart it', options, async t => {
     const f = setup(t)

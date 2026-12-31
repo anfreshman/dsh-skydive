@@ -10,7 +10,7 @@ const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf
 
 // Run the whole client against an in-memory DSH host. Provide a synthetic
 // AudioContext, hook storage, and a surface for the pet's HTML and handlers.
-async function setup(t, { offline = false, nativePet = false, split = false } = {}) {
+async function setup(t, { offline = false, nativePet = false, split = false, silent = false } = {}) {
   const f = fixture({ enabled: true })
   const { engine } = f
   engine.updateConfig({ voiceInputHold: true, voiceOnsetHold: true, voiceFastDirection: true })
@@ -32,15 +32,17 @@ async function setup(t, { offline = false, nativePet = false, split = false } = 
       return { style: {}, addEventListener: (event, fn) => buttons.set(selector + event, fn) }
     },
   }
-  let spec, dispose, deadline
+  let spec, dispose, deadline, pressDeadline
   const sandbox = {
     setTimeout(fn, ms) {
+      if (ms === 4000) return pressDeadline = fn
       if (ms !== 240) return setTimeout(fn, ms)
       deadline = fn
       return fn
     },
     clearTimeout(timer) {
-      if (timer === deadline) deadline = null
+      if (timer === pressDeadline) pressDeadline = null
+      else if (timer === deadline) deadline = null
       else clearTimeout(timer)
     },
     navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
@@ -86,10 +88,11 @@ async function setup(t, { offline = false, nativePet = false, split = false } = 
   }
   vm.runInNewContext(source, sandbox)
   const states = [], cleanup = []
-  let first = true, idx = 0, flush, advanced, preview
+  let first = true, idx = 0, flush, advanced, preview, press
   const react = {
     createElement(tag, props, ...children) {
       if (tag === 'button' && children[0] === '说完了') flush = props.onClick
+      if (tag === 'button' && children[0] === '先停再说') press = props.onClick
       if (tag === 'button' && children[0] === '高级参数/外部端点 ▼') advanced = props.onClick
       if (tag === 'input' && props?.type === 'checkbox') return props
       if (tag === 'label' && children[1]?.startsWith?.('提前一帧等待插话')) preview = children[0]
@@ -110,6 +113,7 @@ async function setup(t, { offline = false, nativePet = false, split = false } = 
   const render = () => {
     idx = 0
     flush = undefined
+    press = undefined
     preview = undefined
     directionButtons.clear()
     const output = ui.SkydiveConsoleSection()
@@ -137,13 +141,20 @@ async function setup(t, { offline = false, nativePet = false, split = false } = 
   await tick()
   const samples = Float32Array.from({ length: 320 * 36 }, (_, i) =>
     i >= 320 * 24 && i % 320 < 240 ? 0.22 * Math.sin(i * Math.PI / 16) : 0)
-  audio.onaudioprocess({ inputBuffer: { getChannelData: () => samples } })
+  const speak = () => audio.onaudioprocess({ inputBuffer: { getChannelData: () => samples } })
+  if (!silent) speak()
   const onset = requests.find(path => path.includes('/voice/onset'))
-  assert.ok(onset)
-  if (!nativePet) engine.updatePetUi({ speaking: true, listening: true })
+  if (!silent) assert.ok(onset)
+  if (!nativePet) engine.updatePetUi({ speaking: !silent, listening: true })
   return { ...f, speech, recognizing: recognizing.promise, post: http.post, publish, frame,
     changes, advanced: () => advanced(), preview: () => { render(); return preview },
     expire: () => deadline?.(),
+    expirePress: () => pressDeadline?.(),
+    speak, mic: () => buttons.get('#sd-pet-micclick')(),
+    press(surface) {
+      if (surface === 'console') { render(); return press }
+      if (host.querySelector('#sd-pet-press')) return buttons.get('#sd-pet-pressclick')
+    },
     displays: () => [host.innerHTML, render(), Object.values(engine._buildDesktopPetPayload()).join(' ')],
     flush: surface => surface === 'pet' ? buttons.get('#sd-pet-flushclick') : flush,
     host, requests, onset, confirmations,
@@ -153,6 +164,86 @@ async function setup(t, { offline = false, nativePet = false, split = false } = 
       return host.querySelector(selector) ? buttons.get(selector + 'click') : undefined
     },
     done: run.promise }
+}
+
+for (const surface of ['pet', 'console']) {
+  test(surface + ' reserves one turn before speech and waits for its own pause confirmation', { timeout: 4000 }, async t => {
+    const f = await setup(t, { silent: true })
+    const press = f.press(surface)
+    assert.equal(press(), true)
+    assert.equal(press(), false)
+    const [path] = f.requests
+    assert.match(path, /^\/skydive\/voice\/onset\?turn=v2_\d{13}_press-[\w-]+&scope=/)
+    const base = f.engine.getSnapshot()
+    assert.equal(new URL(path, 'http://localhost').searchParams.get('scope'), base.voiceOnsetScope)
+    assert.equal(f.press(surface), undefined)
+    await tick()
+    f.publish({ ...base, voiceInputPending: true, voicePressTurn: 'other' })
+    for (const text of f.displays().slice(0, 2)) {
+      assert.match(text, /等待你说话/)
+      assert.doesNotMatch(text, /已暂停新动作|说完了/)
+    }
+    f.expire()
+    for (const text of f.displays().slice(0, 2)) assert.match(text, /暂停未确认/)
+    assert.equal((await f.post(path)).body.held, true)
+    for (const text of f.displays().slice(0, 2)) assert.match(text, /已暂停新动作，请在 4 秒内开口/)
+    f.speak()
+    f.expirePress()
+    assert.equal(f.press(surface), undefined)
+    for (const text of f.displays().slice(0, 2)) {
+      assert.match(text, /说完了/)
+      assert.doesNotMatch(text, /4 秒内开口|暂停未确认/)
+    }
+    assert.deepEqual(f.requests, [path])
+    f.flush(surface)()
+    await f.recognizing
+    assert.deepEqual(f.requests, [path, path.replace('/onset', '/utterance')])
+    f.tail.resolve('k left\ndone stale\n')
+    f.speech.resolve('改到上边')
+    assert.equal((await f.done).status, 'completed')
+    assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+  })
+}
+
+test('a lost press retries only its original turn and never confirms a pause locally', async t => {
+  const f = await setup(t, { silent: true, offline: true })
+  assert.equal(f.press('console')(), true)
+  await tick()
+  const [path] = f.requests
+  assert.deepEqual(f.requests, [path, path])
+  f.expire()
+  for (const text of f.displays().slice(0, 2)) {
+    assert.match(text, /暂停未确认/)
+    assert.doesNotMatch(text, /已暂停新动作/)
+  }
+  f.speak()
+  f.expirePress()
+  assert.deepEqual(f.requests, [path, path])
+  for (const text of f.displays().slice(0, 2)) assert.match(text, /说完了/)
+})
+
+for (const reason of ['silence', 'mic', 'scope']) {
+  test('press reservation cancels once on ' + reason, async t => {
+    const f = await setup(t, { silent: true })
+    const base = f.engine.getSnapshot()
+    const press = f.press('pet')
+    f.publish({ ...base, voicePressEnabled: false })
+    assert.equal(f.press('console'), undefined)
+    assert.equal(press(), false)
+    f.publish(base)
+    assert.equal(press(), true)
+    const [path] = f.requests
+    if (reason === 'mic') f.mic()
+    if (reason === 'scope') f.publish({ ...base, voiceOnsetScope: 'next' })
+    f.expirePress()
+    f.expire()
+    assert.deepEqual(f.requests, [path, path + '&cancel=1'])
+    assert.equal(press(), false)
+    for (const text of f.displays().slice(0, 2)) {
+      assert.doesNotMatch(text, /等待你说话|暂停未确认/)
+      if (reason === 'silence') assert.match(text, /未检测到开口[\s\S]*继续[\s\S]*急停/)
+    }
+  })
 }
 
 test('preview setting follows the early guard, saves just its flag and is disabled with Dexter', async t => {

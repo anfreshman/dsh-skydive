@@ -17,7 +17,7 @@ const controller = fragment('const voiceController = (() => {', 'const STATUS_ME
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
 async function fixture(enabled, scope = '', respond, {
-  early, prime = true, version, split = false, preview = false,
+  early, prime = true, version, split = false, preview = false, press = false,
 } = {}) {
   let now = 1700000000000
   const calls = []
@@ -28,7 +28,7 @@ async function fixture(enabled, scope = '', respond, {
     API: '/skydive',
     Date: class extends Date { static now() { return now } },
     setTimeout(fn, ms) {
-      assert.ok(ms === 80 || ms === 240)
+      assert.ok(ms === 80 || ms === 240 || ms === 4000)
       timers.set(fn, ms)
       return fn
     },
@@ -64,7 +64,7 @@ async function fixture(enabled, scope = '', respond, {
     voiceTurnPrefetch: enabled, voiceEarlyGuard: early, voiceSplitOnset: split,
   },
     voiceOnsetScope: scope, voiceCandidateVersion: version, voiceSplitOnsetEnabled: split,
-    voiceCandidatePreviewEnabled: preview })
+    voiceCandidatePreviewEnabled: preview, voicePressEnabled: press })
   assert.equal((await voice.start()).ok, true)
   const silence = new Int16Array(320)
   // Let the filter settle before the first silent frame so the count is exact.
@@ -1087,6 +1087,100 @@ test('stopping during speech cancels only the current recording', async () => {
   assert.equal(calls[1].path, '/skydive/voice/onset')
   assert.equal(calls[1].turn, calls[0].turn)
   assert.equal(calls[1].cancel, '1')
+})
+
+test('press requests a pause with metadata only and reuses its turn for speech', async () => {
+  const f = await fixture(false, 'active', null, { prime: false, press: true })
+  assert.equal(f.voice.pressScope(), 'active')
+  assert.equal(f.voice.pressToSteer(), true)
+  const turn = f.voice.getState().pressTurn
+  assert.match(turn, /^v2_\d{13}_press-/)
+  assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/onset'])
+  assert.equal(f.voice.pressToSteer(), false)
+  assert.equal(f.voice.pressScope(), '')
+
+  f.speak(12)
+  assert.equal(f.voice.getState().speaking, true)
+  assert.equal(f.voice.getState().pressTurn, '')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.voice.flushNow(), true)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.calls[1].path, '/skydive/voice/utterance')
+  assert.equal(f.calls[1].turn, turn)
+  assert.equal(f.calls[1].joined, undefined)
+  utterance(f.calls[1], turn, phraseFrames)
+})
+
+test('press survives split speech and marks only the joined WAV', async () => {
+  const f = await fixture(false, 'active', null, {
+    early: true, prime: false, version: 2, split: true, press: true,
+  })
+  assert.equal(f.voice.pressToSteer(), true)
+  const turn = f.voice.getState().pressTurn
+  f.speak(1, true)
+  f.speak(2)
+  f.pause(12)
+  f.feed(f.harmonic, 4)
+  assert.equal(f.voice.getState().speaking, true)
+  assert.equal(f.voice.getState().pressTurn, '')
+  assert.equal(f.voice.flushNow(), true)
+  const uploads = f.calls.filter(c => c.path === '/skydive/voice/utterance')
+  assert.equal(uploads.length, 1)
+  assert.equal(uploads[0].turn, turn)
+  assert.equal(uploads[0].joined, '1')
+  utterance(uploads[0], turn, 19)
+})
+
+test('press timeout cancels its turn and reports that the task needs checking', async () => {
+  const f = await fixture(false, 'active', null, { prime: false, press: true })
+  assert.equal(f.voice.pressToSteer(), true)
+  const turn = f.voice.getState().pressTurn
+  f.expire(4000)
+  assert.equal(f.voice.getState().pressTurn, '')
+  assert.equal(f.voice.getState().pressExpiredScope, 'active')
+  assert.equal(f.voice.pressScope(), '')
+  const cancels = f.calls.filter(c => c.path === '/skydive/voice/onset' && c.cancel)
+  assert.equal(cancels.length, 1)
+  assert.equal(cancels[0].turn, turn)
+  assert.equal(f.voice.pressToSteer(), false)
+})
+
+test('a matching server snapshot clears the delayed pause warning', async () => {
+  const f = await fixture(false, 'active', () => acknowledgement(false), { prime: false, press: true })
+  assert.equal(f.voice.pressToSteer(), true)
+  const turn = f.voice.getState().pressTurn
+  await new Promise(resolve => setImmediate(resolve))
+  f.expire(240)
+  assert.equal(f.voice.getState().unconfirmedScope, 'active')
+  f.voice.setVoiceSnapshot({
+    voiceOnsetScope: 'active', voicePressEnabled: true, voicePressTurn: turn,
+  })
+  assert.equal(f.voice.getState().unconfirmedScope, '')
+  assert.equal(f.voice.getState().pressTurn, turn)
+})
+
+test('a task-scope change cancels the old press without carrying it forward', async () => {
+  const f = await fixture(false, 'active', null, { prime: false, press: true })
+  assert.equal(f.voice.pressToSteer(), true)
+  const turn = f.voice.getState().pressTurn
+  f.voice.setVoiceSnapshot({ voiceOnsetScope: 'next', voicePressEnabled: true })
+  assert.equal(f.voice.getState().pressTurn, '')
+  assert.equal(f.voice.pressScope(), 'next')
+  const cancels = f.calls.filter(c => c.path === '/skydive/voice/onset' && c.cancel)
+  assert.equal(cancels.length, 1)
+  assert.equal(cancels[0].turn, turn)
+  assert.equal(cancels[0].scope, 'active')
+})
+
+test('press stays unavailable unless the server enables it for this listening task', async () => {
+  const disabled = await fixture(false, 'active', null, { prime: false })
+  assert.equal(disabled.voice.pressScope(), '')
+  assert.equal(disabled.voice.pressToSteer(), false)
+  assert.equal(disabled.calls.length, 0)
+  disabled.voice.setVoiceSnapshot({ voiceOnsetScope: 'active', voicePressEnabled: true, pendingApproval: true })
+  assert.equal(disabled.voice.pressScope(), '')
+  assert.equal(disabled.voice.pressToSteer(), false)
+  assert.equal(disabled.calls.length, 0)
 })
 
 test('default VAD warms at onset and posts a plain WAV after 24 silent frames', async () => {

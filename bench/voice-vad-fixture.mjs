@@ -10,7 +10,7 @@ const voiceSource = client.slice(client.indexOf('function encodePcm16Wav('), cli
 // Simulated 20 ms frames use the real client VAD, pre-roll and encoder.
 export async function endpoint(pcm, snapshot, onStart, paced = false, {
   onSync, onCandidate, onCandidateEnd, onCandidateResume, flushAfterMs, expectUploads = 1, allowMiss = false,
-  frameClock = false, onPreview,
+  frameClock = false, onPreview, beforeSpeech, onSpeaking,
 } = {}) {
   const uploads = []
   let frameEnd = 0
@@ -45,11 +45,16 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, {
   const samples = new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length / 2)
   const start = performance.now()
   for (let i = -24 * 320; i < samples.length + 32 * 320; i += 320) {
+    if (i === 0) beforeSpeech?.(voice)
     if (paced && i >= 0) await delay(Math.max(0, start + (i / 320 + 1) * 20 - performance.now()))
     const frame = new Int16Array(320)
     if (i >= 0) frame.set(samples.subarray(i, i + 320))
     frameEnd = i + 320
     sandbox.feed(frame)
+    if (onSpeaking && voice.getState().speaking) {
+      onSpeaking()
+      onSpeaking = null
+    }
     if (flushAfterMs != null && i + 320 === samples.length + flushAfterMs * 16) {
       assert.equal(voice.flushNow(), true)
       assert.equal(voice.getState().listening, true)
