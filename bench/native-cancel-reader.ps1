@@ -47,7 +47,11 @@ if ($Pipe) {
             held = true;
             bool wake = GetBool(req, "wake", false);
             Emit(new Request { { "event", "pet_action" }, { "action", "fixture_drag_started" } });
-            foreach (int ms in new int[] { 20, 8, 8, 8 }) {
+            int steps = GetInt(req, "steps", -1);
+            if (steps < -1 || steps > 100) throw new ArgumentOutOfRangeException("steps");
+            int count = steps == -1 ? 4 : steps + 2;
+            for (int i = 0; i < count; i++) {
+                int ms = i == 0 ? 20 : (steps >= 0 && i == count - 1 ? 18 : 8);
                 if (wake) WaitInputDelay(ms);
                 else Thread.Sleep(ms);
                 CheckInputDeadline();

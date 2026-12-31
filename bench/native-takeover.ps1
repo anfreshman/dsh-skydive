@@ -457,13 +457,21 @@ $code += @'
         Check(Error(TimedAct("key", 2), "input_deadline_exceeded") && calls == 0 && Clean(),
             "combo expires during key mapping before OS submission");
         Start();
+        long beganAt = nowMs;
         Request singleKey = new Request { {"action", "key"}, {"combo", "enter"},
             {"guardId", 41}, {"inputDeadlineMs", nowMs + 1} };
-        Check((bool)Command("act", singleKey)["ok"] && Output == "+13,-13" && Clean(),
-            "single key still releases after deadline during the hold");
+        Check((bool)Command("act", singleKey)["ok"] && nowMs - beganAt == 28 &&
+            Output == "+13,-13" && Clean(),
+            "single key keeps its normal hold and releases even if its deadline passes");
         Start();
-        Check(Error(TimedAct("click", 12), "input_deadline_exceeded") && Output == "move" && Clean(),
-            "click expires after positioning but before button down");
+        beganAt = nowMs;
+        Check(Error(TimedAct("click", 1), "input_deadline_exceeded") && nowMs - beganAt == 1 &&
+            Output == "move" && Clean(), "click positioning wait ends at deadline before button down");
+        Start();
+        beganAt = nowMs;
+        Request untimedClick = new Request { {"action", "click"}, {"guardId", 41}, {"x", 200}, {"y", 300} };
+        Check((bool)Command("act", untimedClick)["ok"] && nowMs - beganAt == 12 && Output == "move,+1,-1" && Clean(),
+            "click without a deadline keeps the normal positioning wait");
         Start();
         Check(Error(TimedAct("double_click", 36), "input_deadline_exceeded") &&
             Output == "move,+1,-1" && Clean(), "expired double click stops after first complete click");
@@ -471,9 +479,11 @@ $code += @'
         Check(Error(TimedAct("drag", 15), "input_deadline_exceeded") && Output == "move" && Clean(),
             "drag expires before button down");
         Start();
+        beganAt = nowMs;
         Request dragTimeout = TimedAct("drag", 43);
         Check(Error(dragTimeout, "input_deadline_exceeded") && (bool)dragTimeout["released"] &&
-            Output == "move,+1,move,-1" && Clean(), "drag at deadline releases only the owned button");
+            nowMs - beganAt == 43 && Output == "move,+1,move,-1" && Clean(),
+            "drag wait ends at the deadline and releases only the owned button");
         Check((bool)TimedAct("move", 1)["ok"] && Output == "move,+1,move,-1,move" && Clean(),
             "next movement has its own deadline after a partial drag");
         Start();

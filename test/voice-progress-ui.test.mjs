@@ -88,7 +88,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
   }
   vm.runInNewContext(source, sandbox)
   const states = [], cleanup = []
-  let first = true, idx = 0, flush, advanced, preview, press
+  let first = true, idx = 0, flush, advanced, preview, press, dragBrake
   const react = {
     createElement(tag, props, ...children) {
       if (tag === 'button' && children[0] === '说完了') flush = props.onClick
@@ -96,6 +96,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
       if (tag === 'button' && children[0] === '高级参数/外部端点 ▼') advanced = props.onClick
       if (tag === 'input' && props?.type === 'checkbox') return props
       if (tag === 'label' && children[1]?.startsWith?.('提前一帧等待插话')) preview = children[0]
+      if (tag === 'label' && children[1]?.startsWith?.('听到强音就松开拖拽')) dragBrake = { input: children[0], title: props.title }
       if (tag === 'button' && props?.['aria-label']?.startsWith?.('改到')) {
         directionButtons.set(props['aria-label'], props.onClick)
       }
@@ -115,6 +116,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
     flush = undefined
     press = undefined
     preview = undefined
+    dragBrake = undefined
     directionButtons.clear()
     const output = ui.SkydiveConsoleSection()
     first = false
@@ -148,6 +150,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
   if (!nativePet) engine.updatePetUi({ speaking: !silent, listening: true })
   return { ...f, speech, recognizing: recognizing.promise, post: http.post, publish, frame,
     changes, advanced: () => advanced(), preview: () => { render(); return preview },
+    dragBrake: () => { render(); return dragBrake },
     expire: () => deadline?.(),
     expirePress: () => pressDeadline?.(),
     speak, mic: () => buttons.get('#sd-pet-micclick')(),
@@ -263,6 +266,26 @@ test('preview setting follows the early guard, saves just its flag and is disabl
   f.engine.updateConfig({ dexterEnabled: true })
   f.publish(f.engine.getSnapshot())
   assert.equal(f.preview().disabled, true)
+})
+
+test('Windows drag brake requires takeover and every early speech guard, warns about drops and saves only its flag', async t => {
+  const f = await setup(t, { silent: true })
+  f.advanced()
+  const config = { nativeTakeover: true, voiceMicroTurn: true, voiceInputHold: true, voiceOnsetHold: true, voiceEarlyGuard: true }
+  for (const key of Object.keys(config)) {
+    f.engine.updateConfig({ ...config, [key]: false })
+    f.publish(f.engine.getSnapshot())
+    assert.equal(f.dragBrake(), undefined, key)
+  }
+  f.engine.updateConfig(config)
+  f.publish(f.engine.getSnapshot())
+  const { input, title } = f.dragBrake()
+  assert.equal(input.checked, false)
+  assert.match(title, /仅限 Windows.*任务开始前.*连续两帧强音符合语音特征.*预通知不会触发.*放在当前位置.*无关人声也可能触发暂停/)
+  await input.onChange({ target: { checked: true } })
+  await tick()
+  assert.deepEqual(f.changes, [{ voiceDragBrake: true }])
+  assert.equal(f.dragBrake().input.checked, true)
 })
 
 for (const nativePet of [false, true]) {

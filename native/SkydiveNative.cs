@@ -878,7 +878,16 @@ namespace SkydiveNative
                 while (remaining > 0)
                 {
                     CheckInputDeadline(releasePending);
-                    if (!Monitor.Wait(GuardLock, remaining)) break;
+                    int waitMs = remaining;
+                    if (!releasePending && _inputDeadlineMs > 0)
+                    {
+                        long budget = _inputDeadlineMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        // Don't sleep beyond the input's deadline. Keep the normal
+                        // key hold when the matching key-up is already owed.
+                        if (budget <= 0) throw new OperationCanceledException("input_deadline_exceeded");
+                        if (budget < waitMs) waitMs = (int)budget;
+                    }
+                    if (!Monitor.Wait(GuardLock, waitMs) && waitMs == remaining) break;
                     remaining = ms - unchecked(Environment.TickCount - start);
                 }
                 CheckInputDeadline(releasePending);

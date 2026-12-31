@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events'
 import { setImmediate as nextTick } from 'node:timers/promises'
 
 import { SkydiveEngine } from '../lib/engine.js'
+import { voiceServer } from '../bench/voice-upload-fixture.mjs'
 
 function fixture(t, { firstText = 'k enter\n', cancel, firstError = 'input_cancelled' } = {}) {
   const firstAct = Promise.withResolvers()
@@ -344,3 +345,187 @@ test('late failed release blocks voice resume even when cancellation succeeded',
   assert.equal(f.engine.getSnapshot().status, 'paused_takeover')
   assert.equal(f.actions.length, 1)
 })
+
+async function dragging(t, config = {}, options = {}) {
+  const f = fixture(t, { firstText: 'd 100 100 600 600\n', ...options })
+  f.engine.updateConfig({ voiceEarlyGuard: true, voiceDragBrake: true, ...config })
+  const run = await f.engine.start('Move the highlighted item')
+  const first = await f.firstAct.promise
+  const scope = f.engine.voiceOnsetScope()
+  const at = Date.now()
+  return { ...f, run, first, scope, at, candidate: (id = 'voice', profile, time = at) =>
+    f.engine.deferVoiceCandidate(scope, time, id, profile, true) }
+}
+
+test('a new strong candidate replaces the preview only once and still honors a prior stop', { timeout: 3000 }, async t => {
+  const f = await dragging(t, { voiceCandidatePreview: true, voiceFastStop: true })
+  assert.ok(f.candidate('prefix', 'preview'))
+  assert.deepEqual(f.cancels, [])
+  assert.ok(f.candidate())
+  assert.equal(f.candidate(), false)
+  assert.equal(f.candidate('duplicate'), false)
+  f.cancellation.resolve({ ok: true, released: true })
+  f.oldModelTail.resolve()
+  f.continueAct.resolve()
+  await nextTick()
+  const target = f.engine.captureVoiceTarget(f.at - 1)
+  const hold = f.engine.beginVoiceInputHold(target, 3000, true)
+  assert.ok(hold.beginRecognition())
+  const stop = await f.engine.handleVoiceText('停止操作', { target, voiceHold: hold })
+  hold.finish()
+  assert.equal(stop.intent, 'stop')
+  assert.equal((await f.run.promise).status, 'stopped')
+  assert.equal(f.actions.length, 1)
+  assert.deepEqual(f.cancels, [41])
+})
+
+test('a delayed older direction cannot resume a braked drag', { timeout: 3000 }, async t => {
+  const f = await dragging(t)
+  assert.ok(f.candidate())
+  f.cancellation.resolve({ ok: true, released: true })
+  f.oldModelTail.resolve()
+  f.continueAct.resolve()
+  const target = f.engine.captureVoiceTarget(f.at - 1)
+  const hold = f.engine.beginVoiceInputHold(target, 3000, true)
+  assert.ok(hold.beginRecognition())
+  assert.equal((await f.engine.handleVoiceText('改到上边', { target, voiceHold: hold })).intent, 'stale_voice')
+  hold.finish()
+  const result = await f.run.promise
+  assert.equal(result.status, 'paused_takeover')
+  assert.match(result.summary, /途中放下/)
+  assert.equal(f.actions.length, 1)
+  assert.deepEqual(f.cancels, [41])
+})
+
+test('ignored audio or classifier failure after another pause cannot resume a braked drag', { timeout: 3000 }, async t => {
+  const f = await dragging(t)
+  f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'ignore' })
+  assert.ok(f.candidate())
+  f.cancellation.resolve({ ok: true, released: true })
+  f.oldModelTail.resolve()
+  f.continueAct.resolve()
+  await nextTick()
+  assert.equal((await f.engine.voiceBargeIn()).ok, true)
+  const ignored = await f.engine.handleVoiceText('hello')
+  assert.equal(ignored.intent, 'ignore')
+  f.engine.voiceInterpretImpl = () => { throw new Error('classifier offline') }
+  const unresolved = await f.engine.handleVoiceText('hello')
+  assert.equal(unresolved.ok, false)
+  assert.equal(unresolved.intent, 'unresolved')
+  assert.equal((await f.engine.resume('', { silent: true })).error, 'drag_confirmation_required')
+  assert.equal(f.engine.getSnapshot().status, 'paused_takeover')
+  assert.match(f.engine.getSnapshot().summary, /途中放下/)
+  assert.equal(f.actions.length, 1)
+  assert.deepEqual(f.cancels, [41])
+  f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'steer', steer: 'Go up' })
+  assert.equal((await f.engine.handleVoiceText('改到上边')).intent, 'steer')
+  expectCorrected(await f.engine._runPromise, f)
+})
+
+test('unclear joined audio preserves manual direction confirmation after early release', { timeout: 3000 }, async t => {
+  const f = await dragging(t, { voiceSplitOnset: true })
+  f.engine.voiceInterpretImpl = () => JSON.stringify({ intent: 'ignore' })
+  const { post, dispose } = voiceServer(f.engine, async () => '摆到左边。')
+  t.after(dispose)
+  assert.ok(f.candidate())
+  const path = '/skydive/voice/onset?turn=v2_' + Date.now() + '_drag&scope=' + encodeURIComponent(f.scope) + '&joined=1'
+  assert.equal((await post(path)).body.held, true)
+  f.cancellation.resolve({ ok: true, released: true })
+  f.oldModelTail.resolve()
+  f.continueAct.resolve()
+  assert.equal((await post(path.replace('/onset', '/utterance'))).body.intent, 'soft_ignored')
+  const result = await f.run.promise
+  assert.equal(result.status, 'paused_takeover')
+  assert.match(result.summary, /途中放下/)
+  assert.equal(f.actions.length, 1)
+  const scope = result.voiceDirectionScope
+  assert.ok(scope)
+  const stream = f.engine.streamImpl
+  let prompt
+  f.engine.streamImpl = async req => { prompt = req.turns[0].text; return stream(req) }
+  assert.equal((await post('/skydive/voice/confirm-direction', Buffer.from(JSON.stringify({ scope, direction: '上' })))).status, 200)
+  expectCorrected(await f.engine._runPromise, f)
+  assert.match(prompt, /HUMAN_TAKEOVER_NACK:.*改到上边/)
+  assert.match(prompt, /DRAG_INTERRUPTED:/)
+  assert.deepEqual(f.cancels, [41])
+})
+
+for (const lateAck of [false, true]) {
+  test(`strong voice during a drag stops old input before onset, lateAck=${lateAck}`, { timeout: 3000 }, async t => {
+    const f = await dragging(t)
+    assert.equal(f.first.action, 'drag')
+    assert.ok(f.candidate())
+    assert.deepEqual(f.cancels, [41])
+    assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'pausing')
+    f.continueAct.resolve()
+    f.oldModelTail.resolve()
+    if (!lateAck) f.cancellation.resolve({ ok: true, released: true })
+    await nextTick()
+    assert.equal(f.frames.length, 1)
+    assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+    if (!lateAck) assert.equal(f.engine.getSnapshot().voiceProgress.phase, 'drag')
+    const target = f.engine.captureVoiceTarget()
+    const hold = f.engine.beginVoiceInputHold(target, 3000, true)
+    assert.ok(hold)
+    assert.equal(f.engine.adjustVoiceCandidate(f.scope, f.at, 'end', 'voice'), false)
+    const stream = f.engine.streamImpl
+    let prompt
+    f.engine.streamImpl = async req => { prompt = req.turns[0].text; return stream(req) }
+    await correct(f.engine, target, hold)
+    await nextTick()
+    if (lateAck) {
+      assert.equal(f.frames.length, 1)
+      f.cancellation.resolve({ ok: true, released: true })
+    }
+    expectCorrected(await f.run.promise, f)
+    assert.match(prompt, /DRAG_INTERRUPTED:.*drop/)
+    assert.deepEqual(f.cancels, [41])
+  })
+}
+
+for (const reason of ['timeout', 'settings', 'noise', 'failed release']) {
+  test(`a braked drag cannot silently restart after ${reason}`, { timeout: 3000 }, async t => {
+    const f = await dragging(t)
+    assert.ok(f.candidate())
+    f.continueAct.resolve()
+    f.oldModelTail.resolve()
+    f.cancellation.resolve({ ok: true, released: reason !== 'failed release' })
+    await nextTick()
+    if (reason === 'settings') f.engine.updateConfig({ voiceDragBrake: false })
+    if (reason === 'noise') {
+      const target = f.engine.captureVoiceTarget()
+      const hold = f.engine.beginVoiceInputHold(target, 3000, true)
+      assert.equal(hold.beginRecognition(), true)
+      hold.finish()
+    }
+    const result = await f.run.promise
+    assert.equal(result.status, 'paused_takeover')
+    assert.equal(result.preemptReason, 'voice_input_failed')
+    if (reason === 'failed release') assert.match(result.inputReleaseWarning, /无法确认/)
+    assert.equal(f.frames.length, 1)
+    assert.equal(f.actions.length, 1)
+    assert.deepEqual(f.cancels, [41])
+    if (reason === 'timeout') expectCorrected(await (await f.engine.resume()).promise, f)
+  })
+}
+
+for (const reason of ['disabled', 'preview', 'missing id', 'old candidate', 'key', 'late enable', 'wrong scope', 'no brake flag']) {
+  test(`drag brake does not cancel for ${reason}`, { timeout: 3000 }, async t => {
+    const f = await dragging(t, {
+      voiceDragBrake: !['disabled', 'late enable'].includes(reason), voiceCandidatePreview: true,
+    }, reason === 'key' ? { firstText: 'k enter\n' } : {})
+    if (reason === 'late enable') f.engine.updateConfig({ voiceDragBrake: true })
+    if (reason === 'wrong scope') assert.equal(f.engine.deferVoiceCandidate('other', f.at, 'other', '', true), false)
+    else assert.ok(f.engine.deferVoiceCandidate(f.engine.voiceOnsetScope(),
+      reason === 'old candidate' ? f.at - 100 : f.at, reason === 'missing id' ? '' : 'voice',
+      reason === 'preview' ? 'preview' : '', reason !== 'no brake flag'))
+    assert.deepEqual(f.cancels, [])
+    assert.equal(f.engine.getSnapshot().voiceInputPending, false)
+    const stopped = f.engine.stop()
+    f.cancellation.resolve({ ok: true, released: true })
+    f.continueAct.resolve()
+    f.oldModelTail.resolve()
+    await stopped
+    assert.equal((await f.run.promise).status, 'stopped')
+  })
+}

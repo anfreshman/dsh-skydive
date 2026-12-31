@@ -641,3 +641,50 @@ powershell.exe -NoProfile -File bench/clipboard-guard.ps1
 node --test test/native-voice-cancel.test.mjs test/native-type-deadline.test.mjs test/native-takeover.test.mjs test/native-shutdown.test.mjs test/voice-progress-ui.test.mjs
 npm run test:isolated
 ```
+
+## v32 · Windows 拖拽途中听到语音时提前松手
+
+在任务开始前同时打开 `nativeTakeover`、`voiceMicroTurn`、`voiceInputHold`、`voiceOnsetHold`、`voiceEarlyGuard`，再打开高级参数里的「听到强音就松开拖拽中的鼠标」。新选项 `voiceDragBrake` 默认关闭。松手可能把物件放在途中，适合在可丢弃的测试画面试用。
+
+客户端在连续两个强音帧后检查第二帧的短程相关性，排除近似单音和双音。符合条件时给本次候选附上 `brake=1`。预通知、缺少编号、旧任务、拖拽前发出的通知和其他类型的动作不会触发提前松手。常规录音与开口判断保持原样。Windows 端还会按输入截止时间缩短等待，保留已经按下的单键所需的正常等待和抬键。
+
+收到合格候选时，先取消旧回复、排队动作和本次拖拽，收到原生释放确认后才显示「已松手」。后来的录音复用这一次取消。新指令需等待释放完成并重新采屏，模型会收到检查落点的提示。未成句、无关语音、重复暂停后收到杂音等情况会保持暂停，等待用户核对。若释放失败，仍需人工重试。分段语音触发的方向确认按钮保留。
+
+### 从音频到动作的对照
+
+用 Windows Huihui 合成中文，按 20 ms 帧送入客户端，经过进程内 HTTP 路由、Windows 固定词表识别、脚本模型和本机 JS/C# 管道。计时从首个均方根幅度达到满量程 0.005 的帧开始。画面与键鼠均为模拟，释放按管道回执计时。试验不模拟中途移动或松手后的真实放置。
+
+四个方向分别配 8、12、18、24 步模拟拖拽，每个组合重复五次。两组均有 20/20 次在第 2 帧按正确方向动作，均无旧拖拽提交。下表为中位数，单位为毫秒。
+
+| 指标 | [关闭](../../../outputs/skydive-v32-window-plain.json) | [开启](../../../outputs/skydive-v32-window-brake.json) |
+| --- | ---: | ---: |
+| 收到暂停状态 | 146.75 | 69.59 |
+| 收到释放确认 | 147.22 | 70.41 |
+| 暂停至释放确认 | 0.51 | 0.47 |
+| 识别完成至新画面 | 0.73 | 0.76 |
+| 首次正确动作 | 1245.57 | 1244.62 |
+
+释放确认提早约 77 ms。两组完整录音到达均约 1226 ms，首次正确动作的耗时几乎没变。这些数据没有涵盖麦克风采集、系统输入延迟、生产模型或真实跨应用任务。
+
+### 得失与反例
+
+[关闭](../../../outputs/skydive-v32-final-plain.json)和[开启](../../../outputs/skydive-v32-final-brake.json)各跑 14 个场景，每项一次。故意加入 5 步和 50 步的极端窗口。10 个方向或停止场景中，旧拖拽提交从 4 次降到 2 次。短窗口和只丢开口通知时拦住了旧动作。丢失全部通知、开口前已提交的动作仍拦不住。两组都没有执行排队的旧回车。
+
+按最终行为独立评分，关闭为 13/14，开启为 11/14。只丢开口通知时提前松手并保持暂停，未完成纠偏。「你好」也导致一次额外暂停。两组都在强制把「上」转写为「下」时按错一次。得分不能作为实际任务成功率。
+
+[音频扫描](../../../outputs/skydive-v32-audio-recheck.json)覆盖 20 个帧偏移、有无合成底噪。初版双音误触 314/640。调整双音增益差筛选并加入短程相关性判断后，单音 0/320、双音 0/640、突发白噪声 0/320。方向 160/160、停止 80/80 满足提前松手条件，无关人声也有 78/80 满足。此处只测信号筛选，不能判断说话意图，也不能推断真人语音表现。
+
+[核心回归](../../../outputs/skydive-v32-core.log)通过 348/348，[隔离套件](../../../outputs/skydive-v32-isolated-tests.txt)通过 690/690。Windows 原生源码编译成功，[内存接管](../../../outputs/skydive-v32-takeover.json)通过 111/111，[读取器](../../../outputs/skydive-v32-reader.json)六条路径各 100 次通过，[模拟管道](../../../outputs/skydive-v32-pipe.json)三组各 100 次通过。
+
+在插件目录运行，需 Windows PowerShell 5.1、中文语音和识别组件。原生回归沿用 v31 的命令。
+
+```powershell
+node bench/native-cancel-voice.mjs --windows-only
+node bench/native-cancel-voice.mjs --windows-only --drag-brake
+node bench/native-cancel-voice.mjs
+node bench/native-cancel-voice.mjs --drag-brake
+node bench/voice-brake-audio.mjs
+node --test test/native-voice-cancel.test.mjs test/voice-phrase-tail.test.mjs test/voice-progress-ui.test.mjs test/voice-input-hold.test.mjs
+npm run build:native
+npm run test:isolated
+```

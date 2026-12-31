@@ -1,0 +1,214 @@
+// Windows, no device input. Exercise real VAD, HTTP handlers, engine and JS/C# pipe.
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { SkydiveEngine } from '../lib/engine.js'
+import { PipeFixture } from './native-cancel-fixture.mjs'
+import { createSpeechWorkers } from './voice-offline-worker.mjs'
+import { endpoint } from './voice-vad-fixture.mjs'
+import { voiceServer } from './voice-upload-fixture.mjs'
+
+const voiceDragBrake = process.argv.includes('--drag-brake')
+const windowsOnly = process.argv.includes('--windows-only')
+const now = () => performance.now()
+const ms = (a, b) => Number.isFinite(a - b) ? +(a - b).toFixed(2) : null
+let trial
+class VoicePipe extends PipeFixture {
+  async capture() {
+    const frameGen = ++trial.frames
+    if (frameGen === 2) trial.fresh = now()
+    return { ok: true, frameGen, captureTs: Date.now(), hash: String(frameGen),
+      changedPixels: 70, jpegBase64: Buffer.from('frame ' + frameGen).toString('base64'),
+      foreground: { process: 'fixture', title: 'Voice drag test' }, elements: [] }
+  }
+  async cancelInputs(guardId) {
+    const t = trial
+    t.cancel ??= now()
+    t.requests++
+    const result = await super.cancelInputs(guardId)
+    assert.ok(result.ok && result.released && !result.held)
+    t.ack ??= now()
+    return result
+  }
+  async act(request) {
+    const t = trial
+    const result = await super.act({ ...request, wake: true, steps: t.steps })
+    t.actions.push({ action: request.action, key: request.combo, frame: request.expectedFrameGen,
+      error: result.error, ok: result.ok, at: now() })
+    return result
+  }
+}
+
+const native = new VoicePipe({ platform: 'win32' })
+const engine = new SkydiveEngine({}, {
+  platform: 'win32', native,
+  config: { mode: 'external', maxSteps: 3, prewarmOnLoad: false, showOverlayHud: false,
+    verifyBeforeDone: false, nativeTakeover: true, voiceMicroTurn: true, voiceInputHold: true,
+    voiceOnsetHold: true, voiceFastDirection: true, voiceFastStop: true, voiceEarlyGuard: true, voiceDragBrake },
+  voiceInterpretImpl: async () => JSON.stringify({ intent: 'ignore' }),
+  async streamImpl(request) {
+    const t = trial
+    if (t.frames === 1) {
+      request.onTextDelta('d 100 100 600 600\n')
+      await t.tail.promise
+      const text = t.noise ? 'done original\n' : 'k enter\ndone obsolete\n'
+      request.onTextDelta(text)
+      return { text }
+    }
+    const guidance = request.turns[0].text.split('\n').find(line => line.startsWith('LIVE_USER_VOICE')) || ''
+    const direction = ({ 上: 'up', 下: 'down', 左: 'left', 右: 'right' })[guidance.match(/([上下左右])边/u)?.[1]]
+    t.direction = direction
+    const key = direction || 'right'
+    const text = 'k ' + key + '\ndone corrected\n'
+    request.onTextDelta(text)
+    return { text }
+  },
+})
+engine.on('event', ({ type, data }) => {
+  if (trial && type === 'state' && data.voiceInputPending) trial.pending ??= now()
+})
+const { windows } = createSpeechWorkers()
+const scenarios = [
+  { name: 'short', steps: 5 },
+  { name: 'narrow', steps: 8 },
+  { name: 'normal', steps: 18, phrase: '改到左边', expected: 'left' },
+  { name: 'long', steps: 50, phrase: '改到下边', expected: 'down' },
+  { name: 'delayed', steps: 18, latency: 60 },
+  { name: 'lost-onset', steps: 18, drop: 'onset' },
+  { name: 'lost-all', steps: 18, drop: 'all' },
+  { name: 'already-sent', steps: 0, after: true },
+  { name: 'wrong-asr', steps: 50, override: '改到下边' },
+  { name: 'stop', steps: 50, phrase: '停止操作', expected: null },
+  { name: 'unrelated', steps: 50, phrase: '你好', expected: 'right' },
+  { name: 'tone', steps: 50, noise: true, phrase: '', expected: null },
+  { name: 'two-tone', steps: 50, noise: true, phrase: '', expected: null },
+  { name: 'burst', steps: 50, noise: true, phrase: '', expected: null },
+]
+// Repeat production-range step counts separately from deliberately
+// stretched/shortened waits and the fault injection cases.
+const windowsToMeasure = [
+  { name: 'default', steps: 8 },
+  { name: 'medium', steps: 12, phrase: '改到右边', expected: 'right' },
+  { name: 'normal', steps: 18, phrase: '改到左边', expected: 'left' },
+  { name: 'maximum', steps: 24, phrase: '改到下边', expected: 'down' },
+]
+
+async function runCase({ name, steps, phrase = '改到上边', expected = 'up', noise, latency, drop, after, override }) {
+  let pcm
+  if (noise) {
+    pcm = Buffer.alloc(1280)
+    let seed = 12345
+    for (let i = 0; i < 640; i++) {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0
+      const tone = Math.sin(i * Math.PI / 20)
+      const sample = name === 'burst' ? seed / 2 ** 31 - 1 :
+        name === 'two-tone' ? tone + Math.sin(i * Math.PI / 10) : tone
+      pcm.writeInt16LE(Math.round(6000 * sample), i * 2)
+    }
+  } else pcm = Buffer.from((await windows.request({ phrase })).pcm, 'base64')
+  let trim = 0
+  while (trim + 640 < pcm.length) {
+    let power = 0
+    for (let i = trim; i < trim + 640; i += 2) power += pcm.readInt16LE(i) ** 2
+    if (Math.sqrt(power / 320) >= 0.005 * 32768) break
+    trim += 640
+  }
+  const t = trial = { steps, noise, frames: 0, actions: [], tail: Promise.withResolvers(), requests: 0, attempts: 0, sync: 0 }
+  const server = voiceServer(engine, async ({ audio }) => {
+    const heard = await windows.request({ wav: audio.toString('base64') })
+    t.asr = now()
+    t.heard = heard.text
+    return override ?? heard.text
+  })
+  const send = async url => {
+    if (latency) await delay(latency)
+    return server.post(url, Buffer.alloc(0))
+  }
+  const candidate = async url => {
+    t.candidate ??= now()
+    t.brakeRequested = url.includes('&brake=1')
+    if (drop !== 'all') t.deferred = (await send(url)).body.deferred
+  }
+  const onset = async url => {
+    t.onset ??= now()
+    t.attempts++
+    t.id ??= new URL(url, 'http://fixture.invalid').searchParams.get('turn')
+    if (drop) return { status: 503 }
+    return send(url)
+  }
+  try {
+    const before = await native.ping()
+    const started = once(native, 'pet_action', { signal: AbortSignal.timeout(5000) })
+    const run = await engine.start('选择右边')
+    const [event] = await started
+    assert.ok(event.action === 'fixture_drag_started' && event.held)
+    if (after) assert.equal((await native.ping()).sends, before.sends + 1)
+    const upload = await endpoint(pcm.subarray(trim), engine.getSnapshot(), onset, true, {
+      beforeSpeech() { t.start = now() }, expectUploads: noise ? 0 : 1,
+      onCandidate: candidate, onCandidateEnd: drop === 'all' ? undefined : send,
+      onCandidateResume: drop === 'all' ? undefined : send,
+      onSync() { t.sync++ },
+    })
+    if (upload) {
+      assert.ok(t.id && t.id === new URL(upload.path, 'http://fixture.invalid').searchParams.get('turn'))
+      t.upload = now()
+      const { body } = await server.post(upload.path, upload.wav)
+      t.intent = body.intent
+    }
+    t.tail.resolve()
+    const result = await run.promise
+    const stats = await native.ping()
+    assert.equal(stats.held, false)
+    assert.equal(stats.sends - before.sends, t.actions.filter(a => a.ok).length)
+    const drag = t.actions.find(a => a.action === 'drag')
+    const keys = t.actions.filter(a => a.ok && a.action === 'key')
+    const first = keys[0]
+    const directed = phrase.startsWith('改到')
+    const matched = !!expected && (!directed || t.direction === expected) && keys.length === 1 && first.key === expected &&
+      first.frame === 2 && t.fresh >= t.ack && t.fresh >= t.asr && result.status === 'completed'
+    const correct = noise ? result.status === 'completed' && keys.length === 0 && drag.ok === true :
+      name === 'stop' ? result.status === 'stopped' && keys.length === 0 : matched
+    return { name, steps, phrase, expected, trimMs: trim / 32, latency, override, heard: t.heard, intent: t.intent,
+      attempts: t.attempts, sync: t.sync, deferred: t.deferred, brakeRequested: t.brakeRequested, requests: t.requests,
+      status: result.status, dragSent: drag.ok === true, dragError: drag.error, releases: stats.releases - before.releases,
+      oldDragSent: (directed || name === 'stop') && drag.ok === true,
+      staleEnter: keys.some(a => a.key === 'enter'), wrongDirection: directed && keys.some(a => a.key !== expected),
+      falsePause: !directed && name !== 'stop' && result.status === 'paused_takeover',
+      keys: keys.map(a => a.key), correct, frames: t.frames,
+      candidateMs: ms(t.candidate, t.start), onsetMs: ms(t.onset, t.start), pauseMs: ms(t.pending, t.start),
+      releaseMs: ms(t.ack, t.start), dragEndMs: ms(drag.at, t.start), onsetToPauseMs: ms(t.pending, t.onset),
+      pauseToReleaseMs: ms(t.ack, t.pending), cancelToAckMs: ms(t.ack, t.cancel), uploadMs: ms(t.upload, t.start),
+      asrMs: ms(t.asr, t.upload), asrToFrameMs: ms(t.fresh, t.asr), releaseToActionMs: ms(first?.at, t.ack),
+      firstCorrectMs: directed && matched ? ms(first.at, t.start) : null }
+  } finally {
+    t.tail.resolve()
+    server.dispose()
+  }
+}
+try {
+  assert.equal((await native.ensureStarted()).fixture, 'simulated-input')
+  const rows = []
+  for (let sample = 0; sample < (windowsOnly ? 5 : 1); sample++) {
+    for (const scenario of (windowsOnly ? windowsToMeasure : scenarios)) {
+      rows.push({ sample, ...await runCase(scenario) })
+    }
+  }
+  const count = key => rows.filter(row => row[key]).length
+  const median = key => {
+    const values = rows.map(row => row[key]).filter(Number.isFinite).sort((a, b) => a - b)
+    const mid = Math.floor(values.length / 2)
+    return values.length ? +((values[mid] + values[(values.length - 1) >> 1]) / 2).toFixed(2) : null
+  }
+  console.log(JSON.stringify({
+    scope: 'Windows fixed grammar and Huihui, paced client audio, in-process HTTP and JS/C# pipe. Scripted model, frames and input.',
+    timing: 'From first 20 ms PCM block with RMS >= 0.005. Pause = first voiceInputPending state, release = first cancel ACK. Negative onsetToPause means pause before confirmed VAD. Actions measured at ACK.',
+    scoring: 'correct scores final behavior separately from prior drag commits. wrong-asr substitutes a valid wrong transcript. lost-onset drops retries and sync, lost-all also drops candidate notices. Motion before release and actual drop effects are not simulated.',
+    voiceDragBrake, windowsOnly, cases: rows.length, correct: count('correct'), staleEnter: count('staleEnter'),
+    ...(windowsOnly && { medians: Object.fromEntries(['pauseMs', 'releaseMs', 'pauseToReleaseMs', 'asrToFrameMs',
+      'firstCorrectMs'].map(key => [key, median(key)])) }),
+    oldDragSent: count('oldDragSent'), falsePause: count('falsePause'), wrongDirection: count('wrongDirection'), rows,
+  }, null, 2))
+} finally {
+  windows.close()
+  await engine.dispose()
+}

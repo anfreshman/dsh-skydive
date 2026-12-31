@@ -17,7 +17,7 @@ const controller = fragment('const voiceController = (() => {', 'const STATUS_ME
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
 async function fixture(enabled, scope = '', respond, {
-  early, prime = true, version, split = false, preview = false, press = false,
+  early, prime = true, version, split = false, preview = false, press = false, brake,
 } = {}) {
   let now = 1700000000000
   const calls = []
@@ -51,6 +51,7 @@ async function fixture(enabled, scope = '', respond, {
         scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
         at: url.searchParams.get('at'), id: url.searchParams.get('id'),
         profile: url.searchParams.get('profile'),
+        ...(url.searchParams.has('brake') && { brake: url.searchParams.get('brake') }),
         ...(url.searchParams.has('joined') && { joined: url.searchParams.get('joined') }),
       })
       if (url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) {
@@ -62,6 +63,7 @@ async function fixture(enabled, scope = '', respond, {
   const voice = vm.runInNewContext([encoder, controller, 'voiceController'].join('\n'), sandbox)
   voice.setVoiceSnapshot({ config: {
     voiceTurnPrefetch: enabled, voiceEarlyGuard: early, voiceSplitOnset: split,
+    ...(brake !== undefined && { voiceDragBrake: brake }),
   },
     voiceOnsetScope: scope, voiceCandidateVersion: version, voiceSplitOnsetEnabled: split,
     voiceCandidatePreviewEnabled: preview, voicePressEnabled: press })
@@ -152,6 +154,56 @@ test('two strong frames send metadata only, preserving seven-frame onset and WAV
 })
 
 const previewOptions = { early: true, prime: false, version: 2, preview: true }
+
+for (const kind of ['single tone', 'unequal dual tone', 'white noise']) {
+  test('drag brake leaves the ordinary candidate unmarked for ' + kind, async () => {
+    const f = await fixture(false, 'run+1', null, { ...previewOptions, brake: true })
+    let seed = 12345
+    const samples = new Int16Array(640)
+    for (let i = 0; i < samples.length; i++) {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0
+      const phase = 2 * Math.PI * i / 16000
+      samples[i] = 6000 * (kind === 'white noise' ? seed / 2 ** 31 - 1 :
+        Math.sin(697 * phase) + (kind === 'single tone' ? 0 : 0.6 * Math.sin(1477 * phase)))
+    }
+    f.feed(samples.subarray(0, 320), 1)
+    f.feed(samples.subarray(320), 1)
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.calls[0].path, '/skydive/voice/candidate')
+    assert.notEqual(f.calls[0].profile, 'preview')
+    assert.equal(f.calls[0].brake, undefined)
+  })
+}
+
+test('only opted-in harmonic speech marks a drag brake, preserving onset and WAV bytes', async () => {
+  let reference
+  for (const brake of [undefined, false, true]) {
+    const f = await fixture(false, 'run+1', null, { ...previewOptions, brake })
+    const frame = Int16Array.from(f.tone, (_, i) => {
+      const phase = i * Math.PI / 20
+      return 6000 * Math.sin(phase) + 3800 * Math.sin(2 * phase) +
+        3200 * Math.sin(3 * phase) + 2600 * Math.sin(5 * phase)
+    })
+    f.feed(frame, 2)
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.calls[0].path, '/skydive/voice/candidate')
+    assert.equal(f.calls[0].brake, brake ? '1' : undefined)
+    assert.equal(f.calls[0].body, undefined)
+    f.feed(frame, 4)
+    assert.equal(f.voice.getState().speaking, false)
+    f.feed(frame, 1)
+    assert.equal(f.calls[1].path, '/skydive/voice/onset')
+    f.feed(frame, 4)
+    f.speak(1) // Use the fixture's quiet tail to let the filter settle.
+    f.pause(24)
+    assert.equal(f.calls.length, 3)
+    assert.ok(f.calls.slice(1).every(c => c.brake === undefined))
+    utterance(f.calls[2], f.calls[1].turn, phraseFrames + 24)
+    const wav = Buffer.from(f.calls[2].body)
+    reference ??= wav
+    assert.deepEqual(wav, reference)
+  }
+})
 
 test('a weak lead-in previews speech one frame early without changing the tonal candidate or WAV', async () => {
   const recordings = []
