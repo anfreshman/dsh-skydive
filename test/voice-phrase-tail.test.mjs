@@ -495,6 +495,86 @@ function noiseFrame() {
   return noise
 }
 
+// Generate a continuous 100 Hz harmonic series offset from the 20 ms
+// capture clock. Both edges land inside frames, including the quiet padding.
+function offsetBurst(gains, offset, harmonics = [3, 5, 7, 11, 13, 17, 19, 23]) {
+  const pcm = new Int16Array((gains.length + 1) * 320)
+  for (let i = 0; i < gains.length * 320; i++) {
+    const angle = 2 * Math.PI * i / 160
+    pcm[offset + i] = gains[Math.floor(i / 320)] * harmonics.reduce((s, k) => s + Math.sin(k * angle), 0)
+  }
+  return pcm
+}
+
+for (const mode of ['fifth frame', 'sixth frame', 'deadline', 'expired', 'disabled', 'weak prefix',
+  'weak return', 'second gap', 'long gap', 'stationary two-tone', 'loud tail']) {
+  test('off-grid split onset: ' + mode, async () => {
+    const f = await fixture(false, 'active', null, {
+      early: true, prime: false, version: 2, split: mode !== 'disabled',
+    })
+    const prefix = offsetBurst([mode === 'weak prefix' ? 400 : 650, 2300], 160)
+    const gap = mode === 'long gap' ? 13 : 12
+    const late = mode === 'sixth frame' || mode === 'loud tail'
+    let returning = offsetBurst([3300, 2400, 1650, mode === 'weak return' ? 480 : 1050], 128)
+    if (late) {
+      // Only the final pair has a common pitch, after three declining noise frames.
+      returning = offsetBurst([0, 0, 0, 1050, mode === 'loud tail' ? 900 : 390], 160)
+      for (const [i, gain] of [2, 1.5, 1].entries()) {
+        returning.set(noiseFrame().map(x => x * gain), 160 + i * 320)
+      }
+    } else if (mode === 'stationary two-tone') {
+      returning = offsetBurst([4200, 4200, 4200, 4200, 4200], 128, [5, 13])
+    }
+    for (let i = 0; i < prefix.length; i += 320) f.feed(prefix.subarray(i, i + 320), 1)
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.calls[0].path, '/skydive/voice/candidate')
+    assert.equal(f.calls[0].profile, ['disabled', 'weak prefix'].includes(mode) ? null : 'tonal')
+    f.pause(gap)
+    for (let i = 0; i < returning.length; i += 320) {
+      assert.equal(f.voice.getState().speaking, false)
+      if (i === 320 && mode === 'second gap') f.pause(1)
+      if (i === 1280 && mode === 'deadline') f.advance(80)
+      if (i === 1280 && mode === 'expired') f.advance(81)
+      f.feed(returning.subarray(i, i + 320), 1)
+    }
+    const joined = ['fifth frame', 'sixth frame', 'deadline'].includes(mode)
+    assert.equal(f.voice.getState().speaking, joined)
+    assert.equal(f.voice.flushNow(), joined)
+    if (!joined) {
+      assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
+      return
+    }
+    assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
+      '/skydive/voice/candidate/resume', '/skydive/voice/onset', '/skydive/voice/utterance'])
+    const [, , onset, wav] = f.calls
+    assert.equal(onset.joined, '1')
+    assert.equal(wav.joined, '1')
+    utterance(wav, onset.turn, 3 + gap + returning.length / 320)
+    assert.deepEqual(Buffer.from(wav.body).subarray(44), Buffer.concat([
+      Buffer.from(prefix.buffer), Buffer.alloc(gap * 640), Buffer.from(returning.buffer),
+    ]))
+  })
+}
+
+for (const offset of [2, 10, 18]) {
+  test('fading dual tones at ' + offset + ' ms cannot join through early or aligned onset', async () => {
+    for (const harmonics of [[5, 13], [4, 12]]) {
+      const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+      function burst(gains) {
+        const pcm = offsetBurst(gains, offset * 16, harmonics)
+        for (let i = 0; i < pcm.length; i += 320) f.feed(pcm.subarray(i, i + 320), 1)
+      }
+      burst([2500, 6900])
+      assert.equal(f.calls[0].path, '/skydive/voice/candidate')
+      f.pause(10)
+      burst([6900, 5200, 4100, 2900, 600])
+      assert.equal(f.voice.getState().speaking, false)
+      f.pause(25)
+      assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
+    }
+  })
+}
+
 // A voiced consonant can take most of the returning syllable to settle.
 // Three non-periodic frames then two harmonics put the first common
 // period at frame five. No microphone or speech synthesizer is required.
