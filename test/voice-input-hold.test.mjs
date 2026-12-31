@@ -38,6 +38,8 @@ async function candidateTask(t, opts = {}, config = {}) {
   const f = setup(t, opts)
   const { engine } = f
   assert.equal(engine.getConfig().voiceEarlyGuard, false)
+  assert.equal(engine.getConfig().voiceSplitOnset, false)
+  assert.equal(engine.updateConfig({ voiceSplitOnset: 'true' }).voiceSplitOnset, false)
   assert.equal(engine.updateConfig({ voiceEarlyGuard: 'true' }).voiceEarlyGuard, false)
   engine.updateConfig({ voiceOnsetHold: true, voiceEarlyGuard: true, ...config })
   const server = voiceServer(engine, async () => '改到上边')
@@ -45,8 +47,9 @@ async function candidateTask(t, opts = {}, config = {}) {
   const run = await engine.start('选择左边')
   await f.ready
   const scope = engine.voiceOnsetScope()
-  const candidate = async (at = Date.now(), target = scope, id = 'current') => {
-    const url = '/skydive/voice/candidate?at=' + at + '&scope=' + encodeURIComponent(target) + '&id=' + id
+  const candidate = async (at = Date.now(), target = scope, id = 'current', profile = '') => {
+    const url = '/skydive/voice/candidate?at=' + at + '&scope=' + encodeURIComponent(target) + '&id=' + id +
+      (profile ? '&profile=' + profile : '')
     return (await server.post(url, Buffer.alloc(0))).body.deferred
   }
   const adjust = async (event, at, target = scope, id = 'current') => {
@@ -56,6 +59,29 @@ async function candidateTask(t, opts = {}, config = {}) {
   }
   return { ...f, scope, candidate, adjust, post: server.post, done: run.promise }
 }
+
+for (const flag of ['voiceSplitOnset', 'voiceEarlyGuard', 'voiceOnsetHold', 'voiceInputHold', 'voiceMicroTurn']) {
+  test('split onset requires ' + flag + ' at task start', options, async t => {
+    const f = await candidateTask(t, {}, { voiceSplitOnset: true, [flag]: false })
+    f.engine.updateConfig({ [flag]: true })
+    assert.equal(f.engine.getSnapshot().voiceSplitOnsetEnabled, false)
+    await f.engine.stop()
+    await f.done
+  })
+}
+
+test('disabling split onset invalidates the recording scope and releases the wait', options, async t => {
+  const f = await candidateTask(t, {}, { voiceSplitOnset: true })
+  assert.equal(f.engine.getSnapshot().voiceSplitOnsetEnabled, true)
+  assert.equal(await f.candidate(), true)
+  f.engine.updateConfig({ voiceSplitOnset: false })
+  assert.notEqual(f.engine.voiceOnsetScope(), f.scope)
+  assert.equal(f.engine.getSnapshot().voiceSplitOnsetEnabled, false)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+  await f.engine.stop()
+  await f.done
+  assert.equal(f.engine.getSnapshot().voiceSplitOnsetEnabled, false)
+})
 
 for (const flag of ['voiceEarlyGuard', 'voiceOnsetHold', 'voiceInputHold', 'voiceMicroTurn']) {
   test('candidate requires ' + flag + ' at task start', options, async t => {
@@ -137,6 +163,77 @@ test('legacy candidates without an ID keep the fixed timeout', options, async t 
   f.tail.resolve('k left\ndone original\n')
   assert.equal((await f.done).status, 'completed')
   assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+})
+
+for (const event of ['end', 'resume', 'lost']) {
+  test('bounded tonal window with delayed notifications: ' + event, options, async t => {
+    const f = await candidateTask(t)
+    assert.equal(f.engine.getSnapshot().voiceCandidateVersion, 2)
+    const at = Date.now()
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+    const send = time => f.candidate(time, f.scope, 'current', 'tonal')
+    assert.equal(await send(at - 420), false)
+    assert.equal(await f.adjust('resume', at), false)
+    t.mock.timers.tick(40)
+    assert.equal(await send(at), true)
+    const original = f.engine._sessionCtx.voiceCandidate
+    t.mock.timers.tick(219)
+    assert.equal(await f.adjust('end', at), false)
+    assert.equal(await f.adjust('resume', at, f.scope, 'other'), false)
+    assert.equal(f.engine._sessionCtx.voiceCandidate, original)
+    if (event === 'end') {
+      t.mock.timers.tick(1)
+      assert.equal(await f.adjust('end', at), true)
+    } else {
+      t.mock.timers.tick(160) // age 419 ms, one millisecond before the initial deadline
+      if (event === 'resume') {
+        assert.equal(await f.adjust('resume', at), true)
+        assert.equal(await f.adjust('resume', at), false)
+        assert.equal(await f.adjust('end', at), false)
+        t.mock.timers.tick(40)
+        assert.equal(await send(Date.now()), false)
+      }
+      assert.equal(f.engine._sessionCtx.voiceCandidate, original)
+      t.mock.timers.tick(1)
+    }
+    assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+    assert.equal(await f.adjust('resume', at), false)
+    t.mock.timers.reset()
+    f.tail.resolve('k left\ndone original\n')
+    assert.equal((await f.done).status, 'completed')
+    assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+  })
+}
+
+test('a tonal resume delivered at age 380 ms extends the original candidate to 460 ms', options, async t => {
+  const f = await candidateTask(t)
+  const at = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: at })
+  assert.equal(await f.candidate(at, f.scope, 'current', 'tonal'), true)
+  t.mock.timers.tick(380)
+  assert.equal(await f.adjust('resume', at), true)
+  t.mock.timers.tick(79)
+  assert.ok(f.engine._sessionCtx.voiceCandidate)
+  t.mock.timers.tick(1)
+  assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+  t.mock.timers.reset()
+  f.tail.resolve('k left\ndone original\n')
+  assert.equal((await f.done).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['left'])
+})
+
+test('unsupported profiles and requests without IDs cannot extend the initial guard', options, async t => {
+  const f = await candidateTask(t)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  for (const [id, profile] of [['', 'tonal'], ['current', 'unknown']]) {
+    assert.equal(await f.candidate(Date.now(), f.scope, id, profile), true)
+    t.mock.timers.tick(200)
+    assert.equal(f.engine._sessionCtx.voiceCandidate, null)
+    t.mock.timers.tick(100)
+  }
+  t.mock.timers.reset()
+  f.tail.resolve('k left\ndone original\n')
+  assert.equal((await f.done).status, 'completed')
 })
 
 test('a replaced scope has a fresh cooldown and ignores adjustments from its predecessor', options, async t => {

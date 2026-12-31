@@ -15,7 +15,7 @@ const encoder = fragment('function encodePcm16Wav(', 'function downsampleTo16k('
 const controller = fragment('const voiceController = (() => {', 'const STATUS_META =')
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
-async function fixture(enabled, scope = '', respond, { early, prime = true } = {}) {
+async function fixture(enabled, scope = '', respond, { early, prime = true, version, split = false } = {}) {
   let now = 1700000000000
   const calls = []
   const timers = new Map()
@@ -47,6 +47,7 @@ async function fixture(enabled, scope = '', respond, { early, prime = true } = {
         turn: url.searchParams.get('turn'), body: options.body,
         scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
         at: url.searchParams.get('at'), id: url.searchParams.get('id'),
+        profile: url.searchParams.get('profile'),
       })
       if (url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) {
         return respond ? respond(calls.length) : acknowledgement(true)
@@ -55,12 +56,16 @@ async function fixture(enabled, scope = '', respond, { early, prime = true } = {
     },
   }
   const voice = vm.runInNewContext([encoder, controller, 'voiceController'].join('\n'), sandbox)
-  voice.setVoiceSnapshot({ config: { voiceTurnPrefetch: enabled, voiceEarlyGuard: early }, voiceOnsetScope: scope })
+  voice.setVoiceSnapshot({ config: {
+    voiceTurnPrefetch: enabled, voiceEarlyGuard: early, voiceSplitOnset: split,
+  },
+    voiceOnsetScope: scope, voiceCandidateVersion: version, voiceSplitOnsetEnabled: split })
   assert.equal((await voice.start()).ok, true)
   const silence = new Int16Array(320)
   // Let the filter settle before the first silent frame so the count is exact.
   const tone = Int16Array.from(silence, (_, i) => i < 240 ? 6000 * Math.sin(i * Math.PI / 16) : 0)
   const quietTone = tone.map(sample => sample / 5)
+  const harmonic = tone.map((x, i) => i < 240 ? x + 3000 * Math.sin(3 * i * Math.PI / 16) : 0)
   const feed = (frame, n) => {
     for (let i = 0; i < n; i++) {
       now += 20
@@ -82,7 +87,7 @@ async function fixture(enabled, scope = '', respond, { early, prime = true } = {
     }
   }
   const background = n => feed(Int16Array.from(tone, x => x / 32), n)
-  return { calls, voice, pause, speak, background, expire, batchSilence(n) {
+  return { calls, voice, pause, speak, background, expire, feed, tone, harmonic, advance(ms) { now += ms }, batchSilence(n) {
     for (let i = 0; i < n; i++) sandbox.feed(silence)
   } }
 }
@@ -329,6 +334,277 @@ test('a 180 ms pause may release a candidate before speech returns', async () =>
   f.speak(7)
   assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
     '/skydive/voice/candidate/end', '/skydive/voice/onset'])
+})
+
+test('a tonal candidate negotiates a longer pause window', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2 })
+  f.speak(2)
+  assert.equal(f.calls[0].path, '/skydive/voice/candidate')
+  assert.equal(f.calls[0].profile, 'tonal')
+  assert.equal(f.calls[0].body, undefined)
+  f.pause(10)
+  f.speak(1)
+  assert.equal(f.calls[1].path, '/skydive/voice/candidate/resume')
+  f.speak(6)
+  assert.equal(f.calls.at(-1).path, '/skydive/voice/onset')
+  assert.equal(f.voice.flushNow(), true)
+  utterance(f.calls.at(-1), f.calls[2].turn, 19)
+  const pcm = Buffer.from(f.calls.at(-1).body).subarray(44)
+  const frame = Buffer.from(f.tone.buffer)
+  assert.deepEqual(pcm, Buffer.concat([frame, frame, Buffer.alloc(10 * 640), ...Array(7).fill(frame)]))
+})
+
+test('tonal silence requires thirteen quiet frames and 260 ms without starting a recording', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2 })
+  f.speak(2)
+  f.batchSilence(13)
+  f.pause(12)
+  assert.equal(f.calls.length, 1)
+  f.pause(1)
+  assert.deepEqual(f.calls[1], { ...f.calls[0], path: '/skydive/voice/candidate/end' })
+  f.pause(12)
+  assert.equal(f.voice.flushNow(), false)
+  assert.equal(f.calls.length, 2)
+})
+
+test('a 240 ms silence after two tonal frames can resume without relaxing ordinary onset', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+  f.speak(2)
+  f.pause(12)
+  assert.equal(f.calls.length, 1)
+  f.feed(f.harmonic, 6)
+  assert.equal(f.voice.getState().speaking, false)
+  assert.equal(f.calls[1].path, '/skydive/voice/candidate/resume')
+  f.feed(f.harmonic, 1)
+  assert.equal(f.calls[2].path, '/skydive/voice/onset')
+  assert.equal(f.voice.flushNow(), true)
+  utterance(f.calls[3], f.calls[2].turn, 21)
+  assert.deepEqual(Buffer.from(f.calls[3].body).subarray(44), Buffer.concat([
+    Buffer.from(f.tone.buffer), Buffer.from(f.tone.buffer), Buffer.alloc(12 * 640),
+    ...Array(7).fill(Buffer.from(f.harmonic.buffer)),
+  ]))
+})
+
+test('six voiced prefix frames keep a delayed resume inside the tonal candidate window', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+  f.speak(6)
+  f.pause(12)
+  f.feed(f.harmonic, 4)
+  assert.equal(f.calls[1].path, '/skydive/voice/candidate/resume')
+  assert.equal(f.voice.getState().speaking, true)
+  assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
+    '/skydive/voice/candidate/resume', '/skydive/voice/onset'])
+  assert.equal(f.voice.flushNow(), true)
+  utterance(f.calls[3], f.calls[2].turn, 22)
+})
+
+for (const gap of [10, 11, 12, 13]) {
+  test('split onset at ' + gap * 20 + ' ms ' + (gap <= 12 ? 'joins' : 'does not join') + ' a returning phrase', async () => {
+    const f = await fixture(false, 'active', null, {
+      early: true, prime: false, version: 2, split: true,
+    })
+    f.speak(1, true)
+    f.speak(2)
+    assert.equal(f.calls[0].path, '/skydive/voice/candidate')
+    assert.equal(f.calls[0].profile, 'tonal')
+    f.pause(gap)
+    f.feed(f.harmonic, 3)
+    assert.equal(f.voice.getState().speaking, false)
+    f.feed(f.harmonic, 1)
+    if (gap <= 12) {
+      assert.equal(f.voice.getState().speaking, true)
+      assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
+        '/skydive/voice/candidate/resume', '/skydive/voice/onset'])
+      assert.equal(f.voice.flushNow(), true)
+      utterance(f.calls.at(-1), f.calls[2].turn, 7 + gap)
+      const wav = Buffer.from(f.calls.at(-1).body)
+      const pcm = wav.subarray(44)
+      const quiet = Buffer.from(Int16Array.from(f.tone, x => x / 5).buffer)
+      const tone = Buffer.from(f.tone.buffer)
+      assert.deepEqual(pcm, Buffer.concat([
+        quiet, tone, tone, ...Array(gap).fill(Buffer.alloc(640)),
+        ...Array(4).fill(Buffer.from(f.harmonic.buffer)),
+      ]))
+    } else {
+      assert.equal(f.voice.getState().speaking, false)
+      f.speak(3)
+      assert.equal(f.voice.getState().speaking, true)
+      assert.equal(f.calls.at(-1).path, '/skydive/voice/onset')
+    }
+  })
+}
+
+for (const gap of [10, 12, 13]) {
+  test('split onset counts the third strong frame before a ' + gap * 20 + ' ms pause', async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    f.speak(3)
+    f.pause(gap)
+    f.feed(f.harmonic, 3)
+    assert.equal(f.voice.getState().speaking, false)
+    f.feed(f.harmonic, 1)
+    assert.equal(f.voice.getState().speaking, gap <= 12)
+    if (gap <= 12) {
+      assert.deepEqual(f.calls.map(c => c.path), ['/skydive/voice/candidate',
+        '/skydive/voice/candidate/resume', '/skydive/voice/onset'])
+      assert.equal(f.voice.flushNow(), true)
+      utterance(f.calls.at(-1), f.calls[2].turn, gap + 7)
+    }
+  })
+}
+
+for (const jitter of [20, 21]) {
+  test('split onset bounds delivery jitter after twelve silent frames at ' + jitter + ' ms', async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    f.speak(3)
+    f.pause(12)
+    f.advance(jitter)
+    f.feed(f.harmonic, 4)
+    assert.equal(f.voice.getState().speaking, jitter <= 20)
+    if (jitter > 20) f.feed(f.harmonic, 3)
+    assert.equal(f.voice.flushNow(), true)
+    utterance(f.calls.at(-1), f.calls[2].turn, jitter <= 20 ? 19 : 15)
+  })
+}
+
+for (const age of [420, 421]) {
+  test('transport grace cannot extend split audio past 420 ms, age ' + age, async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    f.speak(3)
+    f.pause(12)
+    f.feed(f.harmonic, 1)
+    f.advance(age - 340)
+    f.feed(f.harmonic, 3)
+    assert.equal(f.voice.getState().speaking, age === 420)
+    if (age > 420) f.feed(f.harmonic, 3)
+    assert.equal(f.voice.flushNow(), true)
+    utterance(f.calls.at(-1), f.calls[2].turn, age === 420 ? 19 : 15)
+  })
+}
+
+test('split onset keeps the conservative two-frame and weak-return boundaries', async () => {
+  for (const scenario of ['two-frame', 'weak-return', 'aperiodic-return', 'beep', 'fading beep']) {
+    const f = await fixture(false, 'active', null, {
+      early: true, prime: false, version: 2, split: true,
+    })
+    if (scenario === 'two-frame') {
+      f.speak(2)
+      assert.equal(f.calls[0].profile, 'tonal')
+      f.pause(10)
+      f.feed(f.harmonic, 4)
+    } else {
+      f.speak(1, true)
+      f.speak(2)
+      assert.equal(f.calls[0].profile, 'tonal')
+      f.pause(6)
+      if (scenario === 'weak-return') f.feed(f.harmonic.map(x => x / 5), 4)
+      else if (scenario === 'beep') f.speak(4)
+      else if (scenario === 'fading beep') {
+        for (const gain of [1, 0.8, 0.6, 0.4]) f.feed(f.tone.map(x => x * gain), 1)
+      } else {
+        const noise = new Int16Array(320)
+        let seed = 271828
+        for (let i = 0; i < 240; i += 3) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+          noise.fill((seed >>> 16) / 4 - 8192, i, i + 3)
+        }
+        f.feed(noise, 4)
+      }
+    }
+    assert.equal(f.voice.getState().speaking, false)
+    f.speak(2)
+    assert.equal(f.voice.getState().speaking, false)
+    f.speak(1)
+    assert.equal(f.voice.getState().speaking, true)
+    assert.equal(f.calls.at(-1).path, '/skydive/voice/onset')
+  }
+})
+
+for (const mode of ['disabled', 'legacy', 'second gap', 'scope change', 'mic restart', 'config change']) {
+  test('split evidence cannot start recording after ' + mode, async () => {
+    const f = await fixture(false, 'active', null, {
+      early: true, prime: false, version: mode === 'legacy' ? 1 : 2, split: mode !== 'disabled',
+    })
+    f.speak(1, true)
+    f.speak(2)
+    f.pause(5)
+    if (mode === 'second gap') {
+      f.speak(1)
+      f.pause(1)
+    } else if (mode === 'mic restart') {
+      f.voice.stop()
+      await f.voice.start()
+      f.pause(24)
+    } else if (mode === 'scope change' || mode === 'config change') {
+      f.voice.setVoiceSnapshot({ config: { voiceEarlyGuard: true }, voiceCandidateVersion: 2,
+        voiceOnsetScope: mode === 'scope change' ? 'next' : 'active',
+        voiceSplitOnsetEnabled: mode !== 'config change' })
+    }
+    f.feed(f.harmonic, 6)
+    assert.equal(f.voice.getState().speaking, false)
+    assert.equal(f.voice.flushNow(), false)
+    assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
+    f.speak(1)
+    assert.equal(f.voice.getState().speaking, true)
+    assert.equal(f.calls.at(-1).path, '/skydive/voice/onset')
+  })
+}
+
+test('a resumed tonal prefix expires and cannot consume the next cooldown or join a new utterance', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2 })
+  f.speak(2)
+  f.pause(7)
+  f.speak(2)
+  f.pause(7)
+  f.speak(2) // 360 ms
+  assert.equal(f.calls.length, 2)
+  f.pause(3)
+  f.speak(7)
+  assert.equal(Number(f.calls[2].at) - Number(f.calls[0].at), 460)
+  assert.equal(f.voice.flushNow(), true)
+  utterance(f.calls.at(-1), f.calls[3].turn, 15)
+})
+
+for (const sign of [1, -1]) {
+  test('a partial first frame can only delay actions with matching phase, sign ' + sign, async () => {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    const partial = new Int16Array(320)
+    partial.set(f.tone.slice(0, 32).map(x => sign * x), 288)
+    f.feed(partial, 1)
+    f.speak(2)
+    assert.equal(f.calls[0].profile, sign > 0 ? 'tonal' : null)
+    f.pause(5)
+    f.feed(f.harmonic, 4)
+    assert.equal(f.voice.getState().speaking, false)
+    assert.equal(f.voice.flushNow(), false)
+    f.feed(f.harmonic, 3)
+    assert.equal(f.voice.getState().speaking, true)
+  })
+}
+
+test('a single tonal frame followed by strong aperiodic sound keeps the shorter window', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2 })
+  f.speak(1)
+  let seed = 314159
+  const noise = new Int16Array(320)
+  for (let i = 0; i < 240; i += 3) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    noise.fill((seed >>> 16) / 4 - 8192, i, i + 3)
+  }
+  f.feed(noise, 1)
+  assert.equal(f.calls[0].profile, null)
+  f.pause(9)
+  assert.equal(f.calls[1].path, '/skydive/voice/candidate/end')
+})
+
+test('changing task scope drops buffered speech before a delayed onset', async () => {
+  const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2 })
+  f.speak(2)
+  f.pause(10)
+  f.speak(2)
+  f.voice.setVoiceSnapshot({ config: { voiceEarlyGuard: true }, voiceOnsetScope: 'next', voiceCandidateVersion: 2 })
+  f.speak(7)
+  assert.equal(f.voice.flushNow(), true)
+  utterance(f.calls.at(-1), f.calls.at(-2).turn, 7)
 })
 
 test('restarting the microphone discards a single strong frame from the old capture', async () => {

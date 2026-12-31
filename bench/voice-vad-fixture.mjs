@@ -9,9 +9,10 @@ const voiceSource = client.slice(client.indexOf('function encodePcm16Wav('), cli
 
 // Simulated 20 ms frames use the real client VAD, pre-roll and encoder.
 export async function endpoint(pcm, snapshot, onStart, paced = false, {
-  onSync, onCandidate, onCandidateEnd, onCandidateResume, flushAfterMs, expectUploads = 1,
+  onSync, onCandidate, onCandidateEnd, onCandidateResume, flushAfterMs, expectUploads = 1, allowMiss = false,
 } = {}) {
   const uploads = []
+  let frameEnd = 0
   const node = { connect() {}, disconnect() {} }
   const sandbox = {
     API: '/skydive',
@@ -23,7 +24,7 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, {
       close() {}
     } },
     async fetch(path, options) {
-      if (path.includes('/voice/candidate?')) await onCandidate?.(path)
+      if (path.includes('/voice/candidate?')) await onCandidate?.(path, frameEnd)
       if (path.includes('/voice/candidate/end?')) await onCandidateEnd?.(path)
       if (path.includes('/voice/candidate/resume?')) await onCandidateResume?.(path)
       if (path.includes('/voice/onset?')) {
@@ -44,6 +45,7 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, {
     if (paced && i >= 0) await delay(Math.max(0, start + (i / 320 + 1) * 20 - performance.now()))
     const frame = new Int16Array(320)
     if (i >= 0) frame.set(samples.subarray(i, i + 320))
+    frameEnd = i + 320
     sandbox.feed(frame)
     if (flushAfterMs != null && i + 320 === samples.length + flushAfterMs * 16) {
       assert.equal(voice.flushNow(), true)
@@ -52,6 +54,7 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, {
     if (paced && expectUploads > 0 && uploads.length >= expectUploads) break
   }
   voice.stop()
+  if (allowMiss && !uploads.length) return null
   assert.equal(uploads.length, expectUploads, 'Unexpected client VAD segment count')
   return uploads[0]
 }

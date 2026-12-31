@@ -561,7 +561,9 @@ async function checkVoiceMicro(request, enabled, trial, modelTailDelayMs, queued
         followup = server.post(url, Buffer.alloc(0))
         return followup
       }
-      const { path, wav } = await endpoint(pcm, engine.getSnapshot(), url => {
+      const snapshot = engine.getSnapshot()
+      if (gap && !gap.adaptive) snapshot.voiceCandidateVersion = 1
+      const { path, wav } = await endpoint(pcm, snapshot, url => {
         attempts.push(url)
         marks.onset ??= performance.now()
         if (fault === 'both-lost' || fault === 'all-lost') throw new Error('Notification lost')
@@ -784,7 +786,7 @@ try {
   const rows = []
   for (let trial = 1; trial <= 3; trial++) {
     if (gapRace) {
-      for (const ms of [80, 120, 140, 160, 180, 200]) {
+      for (const ms of [80, 120, 140, 160, 180, 200, 240]) {
         for (const adaptive of trial % 2 ? [false, true] : [true, false]) {
           rows.push(await checkVoiceMicro(connection.request, true, trial, 100, false, '', null, true, { ms, adaptive }))
         }

@@ -7,7 +7,10 @@ import { fixture } from './voice-micro-turn.mjs'
 import { voiceServer } from './voice-upload-fixture.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const candidateGuard = process.argv.includes('--candidate')
+const interrupted = process.argv.includes('--interrupted')
+const gapMs = process.argv.includes('--gap-240') ? 240 : 200
+const noticeDelayMs = interrupted && process.argv.includes('--delayed') ? 40 : 0
+const candidateGuard = interrupted || process.argv.includes('--candidate')
 const early = candidateGuard || process.argv.includes('--onset')
 
 const child = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', fileURLToPath(new URL('./voice-offline.ps1', import.meta.url))],
@@ -35,14 +38,25 @@ async function speech(request) {
   }
 }
 
-async function trial(phrase, expectedKey) {
-  const pcm = Buffer.from((await speech({ phrase })).pcm, 'base64')
+async function trial(phrase, expectedKey, source, version, split = false) {
+  let pcm = source
   const f = fixture({ enabled: true })
   f.engine.updateConfig({ voiceInputHold: true, voiceFastDirection: true, voiceFastStop: true,
-    voiceOnsetHold: early, voiceEarlyGuard: candidateGuard })
+    voiceOnsetHold: early, voiceEarlyGuard: candidateGuard, voiceSplitOnset: split })
   f.engine.voiceInterpretImpl = async () => JSON.stringify({ intent: 'ignore' })
-  let heard, asrEnd, onset, onsetStart, oldReply
+  let heard, asrEnd, onset, onsetStart, oldReply, replyTime, cut
   const candidates = []
+  const deliveries = []
+  async function notify(url) {
+    const sent = performance.now()
+    if (noticeDelayMs) await delay(noticeDelayMs)
+    const delivered = performance.now()
+    const response = await server.post(url, Buffer.alloc(0))
+    deliveries.push({ event: new URL(url, 'http://fixture.invalid').pathname.split('/').at(-1),
+      latencyMs: +(delivered - sent).toFixed(1),
+      accepted: response.body.deferred ?? response.body.extended ?? response.body.released ?? response.body.held })
+    return response
+  }
   const server = voiceServer(f.engine, async ({ audio }) => {
     assert.equal(f.engine.getSnapshot().voiceInputPending, true)
     if (!early) f.tail.resolve('k enter\ndone stale\n')
@@ -53,29 +67,57 @@ async function trial(phrase, expectedKey) {
   try {
     const run = await f.engine.start('选择右边')
     await f.ready
+    const snapshot = f.engine.getSnapshot()
+    if (interrupted) {
+      snapshot.voiceCandidateVersion = version
+      // Locate the candidate on the original waveform. Insert the same
+      // gap immediately after that frame in all three arms.
+      await endpoint(source, snapshot, async () => ({ status: 200, body: { ok: true, held: true } }),
+        false, { onCandidate(url, frameEnd) { cut ??= frameEnd * 2 } })
+      assert.ok(cut >= 1280 && cut < source.length)
+      pcm = Buffer.concat([source.subarray(0, cut), Buffer.alloc(gapMs * 32), source.subarray(cut)])
+    }
     const playbackStart = performance.now()
-    const { wav, path } = await endpoint(pcm, f.engine.getSnapshot(), url => {
+    const upload = await endpoint(pcm, snapshot, url => {
       onsetStart = performance.now()
-      onset = server.post(url)
-      oldReply = delay(50).then(() => f.tail.resolve('k enter\ndone stale\n'))
+      onset = notify(url)
+      if (!interrupted) oldReply = delay(50).then(() => f.tail.resolve('k enter\ndone stale\n'))
       return onset
-    }, early, { onCandidateEnd: url => server.post(url, Buffer.alloc(0)),
-      onCandidateResume: url => server.post(url, Buffer.alloc(0)), onCandidate(url) {
+    }, early, { allowMiss: interrupted, onCandidateEnd: notify,
+      onCandidateResume: notify, onCandidate(url) {
       const time = performance.now()
-      const response = server.post(url, Buffer.alloc(0))
-      candidates.push({ time, response })
+      const response = notify(url)
+      const profile = new URL(url, 'http://fixture.invalid').searchParams.get('profile')
+      candidates.push({ time, response, profile })
+      if (interrupted && !oldReply) oldReply = delay(70).then(() => {
+        replyTime = performance.now()
+        f.calls[0].onTextDelta('k enter\n')
+      })
       return response
     } })
     if (!candidateGuard) assert.equal(candidates.length, 0)
-    const notices = await Promise.all(candidates.map(async ({ time, response }) => ({
+    const notices = await Promise.all(candidates.map(async ({ time, response, profile }) => ({
+      profile,
       candidateMs: +(time - playbackStart).toFixed(1), leadMs: +(onsetStart - time).toFixed(1),
       deferred: (await response).body.deferred,
     })))
+    if (!upload) {
+      await oldReply
+      const keys = f.actions.map(a => a.combo)
+      await f.engine.stop()
+      return { phrase, version, split, cutMs: cut / 32, notices, deliveries, keys, stale: keys.includes('enter'),
+        missedOnset: !onset, prefixRetained: false, passed: false }
+    }
+    const { wav, path } = upload
     if (early) {
       assert.equal((await onset).body.held, true)
       await oldReply
+      if (interrupted) {
+        assert.ok(replyTime < onsetStart)
+        f.tail.resolve('done stale\n')
+      }
       await f.tailFinished
-      assert.deepEqual(f.actions, [])
+      if (!interrupted) assert.deepEqual(f.actions, [])
       assert.equal(f.engine.getSnapshot().voiceInputPending, true)
     }
     const start = performance.now()
@@ -86,9 +128,12 @@ async function trial(phrase, expectedKey) {
     return { phrase, heard: heard?.text, confidence: heard?.confidence, intent: body.intent, status: result.status, keys,
       pcmMs: pcm.length / 32, uploadMs: (wav.length - 44) / 32, asrMs: body.stt?.sttMs,
       ...(candidateGuard && { notices }),
+      ...(interrupted && { version, split, deliveries, cutMs: cut / 32,
+        prefixRetained: wav.subarray(44).includes(pcm.subarray(cut - 1280, cut + gapMs * 32 + 4 * 640)),
+        stale: keys.includes('enter'), replyMs: +(replyTime - playbackStart).toFixed(1) }),
       ...(early && { onsetMs: +(onsetStart - playbackStart).toFixed(1),
         onsetToUploadMs: +(start - onsetStart).toFixed(1),
-        oldReplyBeforeUploadMs: +(start - await f.tailFinished).toFixed(1),
+        oldReplyBeforeUploadMs: +(start - (replyTime ?? await f.tailFinished)).toFixed(1),
         pcmToFirstActionMs: keys.length ? +(f.actions[0].ts - playbackStart).toFixed(1) : null }),
       requestToActionMs: keys.length ? +(f.actions[0].ts - start).toFixed(1) : null,
       passed: heard?.text === phrase && body.intent === expectedIntent &&
@@ -104,15 +149,23 @@ async function trial(phrase, expectedKey) {
 try {
   const rows = []
   for (const [phrase, key] of Object.entries({ 改到右边: 'right', 改到左边: 'left', 改到上边: 'up', 改到下边: 'down',
-    停止操作: null, 停止任务: null, 你好: 'right', 嗯嗯: 'right' })) rows.push(await trial(phrase, key))
+    停止操作: null, 停止任务: null, 你好: 'right', 嗯嗯: 'right' })) {
+    const source = Buffer.from((await speech({ phrase })).pcm, 'base64')
+    for (const [version, split] of interrupted ? [[1, false], [2, false], [2, true]] : [[]]) {
+      rows.push(await trial(phrase, key, source, version, split))
+    }
+  }
   console.log(JSON.stringify({
     scope: early
       ? 'Huihui synthetic speech paced at 20 ms/frame, actual VAD, in-process onset and WAV handlers, Windows ASR with eight fixed choices. Mock actions and model. No microphone. Times from PCM start exclude synthesis.'
       : 'Huihui synthetic speech, client VAD in virtual time, upload handler, Windows offline ASR with eight fixed choices. Mock actions and model. No microphone. Times exclude synthesis and VAD.',
-    ...(candidateGuard && { timing: 'Candidate lead relative to ordinary onset. Old model reply scheduled 50 ms after ordinary onset, not a test of earlier replies.' }),
+    ...(interrupted && { noticeDelayMs, gapMs }),
+    ...(candidateGuard && { timing: interrupted
+      ? gapMs + ' ms silence spliced after the first candidate. Stale Enter scheduled 70 ms after candidate, stream remains open. Compare v1, v2 and v2 with split onset on identical PCM. Includes misses.'
+      : 'Candidate lead relative to ordinary onset. Old model reply scheduled 50 ms after ordinary onset, not a test of earlier replies.' }),
     rows,
   }, null, 2))
-  assert.ok(rows.every(row => row.passed))
+  if (!interrupted) assert.ok(rows.every(row => row.passed))
 } finally {
   child.stdin.end()
 }
