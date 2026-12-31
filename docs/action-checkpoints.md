@@ -714,3 +714,23 @@ node --test test/native-voice-cancel.test.mjs test/voice-input-hold.test.mjs tes
 npm run test:isolated
 git diff --check
 ```
+
+## v34 · 拖拽暂停通知重试一次
+
+启用 v32 拖拽保护后，可以额外打开默认关闭的 `voiceDragBrakeRetry`。符合提前松手条件的候选通知若在 40 毫秒内没收到成功的 HTTP 响应，会用同一编号和时间戳再发一次。关闭监听、切换任务、确认开口、等待审批或候选过期都会阻止尚未发出的重试。成功响应只代表通知已送达，松手状态仍以原生确认和任务状态为准。双重投递不会打开第二次等待。已进入人工核对的任务即使关闭相关实验，也仍可选择方向并重新采屏。普通继续依然无法绕过核对。
+
+### 故障对照
+
+沿用 v33 的合成音频、固定词表识别、脚本模型和本机模拟输入。每组在 9 种候选故障下各跑 3 次，统一丢弃开口通知和同步，仍允许稍后上传完整音频。旧拖拽提交从 **15/27 降到 6/27**。传输错误、HTTP 503 与原通知延迟 180 毫秒的短拖拽，各从 3 次降到 0 次。延迟 180 毫秒的长拖拽两组均拦住，释放确认中位数从 253.85 降至 114.22 毫秒。通知已送达但响应丢失、重复投递均未造成重复取消。两组均无旧回车或错误方向，每次只取消一次，最终正确为 27/27，分别有 12 次和 21 次需要模拟人工选择。通知始终过期或全丢，仍各有 3/3 次旧拖拽提交。
+
+原 14 场景另测两组，均有 2 次旧拖拽提交、1 次无关语音误暂停，7/7 次人工选择后正确恢复。`lost-all` 实际丢弃所有早期通知，开启重试后候选发送次数从 1 增至 2，仍无法赶在旧拖拽结束之前。数据不涵盖真实应用的落点和松手副作用。
+
+结果见 [故障对照关闭](../../../outputs/skydive-v34-verified-base.json)、[故障对照开启](../../../outputs/skydive-v34-verified-retry.json)、[原场景关闭](../../../outputs/skydive-v34-verified-base-dev.json)、[原场景开启](../../../outputs/skydive-v34-verified-retry-dev.json)和[隔离测试](../../../outputs/skydive-v34-isolated.txt)（712/712）。
+
+```powershell
+node bench/native-cancel-voice.mjs --drag-brake --confirm-drag --fault-matrix
+node bench/native-cancel-voice.mjs --drag-brake --confirm-drag --fault-matrix --candidate-retry
+node bench/native-cancel-voice.mjs --drag-brake --confirm-drag
+node bench/native-cancel-voice.mjs --drag-brake --confirm-drag --candidate-retry
+npm run test:isolated
+```

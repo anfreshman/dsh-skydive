@@ -11,6 +11,10 @@ import { voiceServer } from './voice-upload-fixture.mjs'
 const voiceDragBrake = process.argv.includes('--drag-brake')
 const voiceDragConfirm = process.argv.includes('--confirm-drag')
 const windowsOnly = process.argv.includes('--windows-only')
+const faultMatrix = process.argv.includes('--fault-matrix')
+const candidateRetry = process.argv.includes('--candidate-retry')
+assert.ok(!faultMatrix || voiceDragBrake && !windowsOnly, '--fault-matrix requires --drag-brake and excludes --windows-only')
+assert.ok(!candidateRetry || voiceDragBrake, '--candidate-retry requires --drag-brake')
 const now = () => performance.now()
 const ms = (a, b) => Number.isFinite(a - b) ? +(a - b).toFixed(2) : null
 let trial
@@ -46,7 +50,8 @@ const engine = new SkydiveEngine({}, {
   platform: 'win32', native,
   config: { mode: 'external', maxSteps: 3, prewarmOnLoad: false, showOverlayHud: false,
     verifyBeforeDone: false, nativeTakeover: true, voiceMicroTurn: true, voiceInputHold: true,
-    voiceOnsetHold: true, voiceFastDirection: true, voiceFastStop: true, voiceEarlyGuard: true, voiceDragBrake, voiceDragConfirm },
+    voiceOnsetHold: true, voiceFastDirection: true, voiceFastStop: true, voiceEarlyGuard: true, voiceDragBrake, voiceDragConfirm,
+    voiceDragBrakeRetry: candidateRetry },
   voiceInterpretImpl: async () => JSON.stringify({ intent: 'ignore' }),
   async streamImpl(request) {
     const t = trial
@@ -96,7 +101,21 @@ const windowsToMeasure = [
   { name: 'maximum', steps: 24, phrase: '改到下边', expected: 'down' },
 ]
 
-async function runCase({ name, steps, phrase = '改到上边', expected = 'up', noise, latency, drop, after, override }) {
+// The fixture intentionally has no live sync fallback. In the loss rows
+// confirmed onset is suppressed so only a timely candidate can save the drag.
+const candidateFaults = [
+  { name: 'candidate-control' },
+  { name: 'candidate-error', candidateFault: 'error' },
+  { name: 'candidate-503', candidateFault: '503' },
+  { name: 'candidate-ack-lost', candidateFault: 'ack-lost' },
+  { name: 'candidate-delay', candidateFault: 'delay' },
+  { name: 'candidate-delay-short', candidateFault: 'delay', steps: 8 },
+  { name: 'candidate-duplicate', candidateFault: 'duplicate' },
+  { name: 'candidate-expired', candidateFault: 'expired' },
+  { name: 'candidate-all-lost', candidateFault: 'all-lost' },
+].map(scenario => ({ steps: 18, drop: 'onset', ...scenario }))
+
+async function runCase({ name, steps, phrase = '改到上边', expected = 'up', noise, latency, drop, after, override, candidateFault }) {
   let pcm
   if (noise) {
     pcm = Buffer.alloc(1280)
@@ -127,10 +146,59 @@ async function runCase({ name, steps, phrase = '改到上边', expected = 'up', 
     if (latency) await delay(latency)
     return server.post(url, Buffer.alloc(0))
   }
+  const deliveries = []
+  const candidatePosts = []
   const candidate = async url => {
     t.candidate ??= now()
-    t.brakeRequested = url.includes('&brake=1')
-    if (drop !== 'all') t.deferred = (await send(url)).body.deferred
+    t.candidateAttempts = (t.candidateAttempts ?? 0) + 1
+    t.brakeRequested ||= url.includes('&brake=1')
+    if (drop === 'all') throw new Error('Injected total candidate loss')
+    if (!faultMatrix) {
+      const response = await send(url)
+      t.deferred ||= response.body.deferred
+      return response
+    }
+    const first = deliveries.length === 0
+    const query = new URL(url, 'http://fixture.invalid').searchParams
+    const entry = { id: query.get('id'), at: Number(query.get('at')), brake: query.get('brake') === '1',
+      attemptMs: ms(now(), t.start), posts: [] }
+    deliveries.push(entry)
+    if (candidateFault === 'all-lost' || first && candidateFault === 'error') {
+      entry.dropped = true
+      throw new Error('Injected candidate transport failure')
+    }
+    if (first && candidateFault === '503') {
+      entry.responseStatus = 503
+      return { status: 503, body: { ok: false } }
+    }
+    const post = async forcedDelay => {
+      if (forcedDelay) await delay(forcedDelay)
+      const posted = now()
+      const ageMs = Date.now() - entry.at
+      const response = await send(url)
+      const deferred = response.body.deferred === true
+      t.deferred ||= deferred
+      entry.posts.push({ postMs: ms(posted, t.start), ageMs, status: response.status, deferred })
+      return response
+    }
+    const work = (async () => {
+      // Delay only the original in the timeout case. For expiry, delay
+      // every attempt past both the ordinary and tonal validity windows.
+      const response = await post(candidateFault === 'expired' ? 500 : first && candidateFault === 'delay' ? 180 : 0)
+      // A duplicate delivery is independent of the response to the original.
+      if (first && candidateFault === 'duplicate') candidatePosts.push(post(25))
+      return response
+    })()
+    candidatePosts.push(work)
+    // The client consumes fetch rejections. Keep the original promise so
+    // fixture errors can still fail the benchmark at the drain below.
+    const response = await work
+    if (first && candidateFault === 'ack-lost') {
+      entry.ackLost = true
+      throw new Error('Injected lost response after server delivery')
+    }
+    entry.responseStatus = response.status
+    return response
   }
   const onset = async url => {
     t.onset ??= now()
@@ -161,6 +229,7 @@ async function runCase({ name, steps, phrase = '改到上边', expected = 'up', 
     t.tail.resolve()
     const result = await run.promise
     const stats = await native.ping()
+    await Promise.all(candidatePosts)
     assert.equal(stats.held, false)
     assert.equal(stats.sends - before.sends, t.actions.filter(a => a.ok).length)
     const drag = t.actions.find(a => a.action === 'drag')
@@ -172,7 +241,8 @@ async function runCase({ name, steps, phrase = '改到上边', expected = 'up', 
     const correct = noise ? result.status === 'completed' && keys.length === 0 && drag.ok === true :
       name === 'stop' ? result.status === 'stopped' && keys.length === 0 : matched
     const row = { name, steps, phrase, expected, trimMs: trim / 32, latency, override, heard: t.heard, intent: t.intent,
-      attempts: t.attempts, sync: t.sync, deferred: t.deferred, brakeRequested: t.brakeRequested, requests: t.requests,
+      attempts: t.attempts, candidateAttempts: t.candidateAttempts ?? 0, sync: t.sync,
+      deferred: t.deferred, brakeRequested: t.brakeRequested, requests: t.requests,
       status: result.status, dragSent: drag.ok === true, dragError: drag.error, releases: stats.releases - before.releases,
       oldDragSent: (directed || name === 'stop') && drag.ok === true,
       staleEnter: keys.some(a => a.key === 'enter'), wrongDirection: directed && keys.some(a => a.key !== expected),
@@ -208,6 +278,27 @@ async function runCase({ name, steps, phrase = '改到上边', expected = 'up', 
         keys: sent.filter(a => a.action === 'key').map(a => a.key), frame: frame?.frameGen,
         selectionToFrameMs: ms(frame?.at, t.selectedAt), selectionToActionMs: ms(action?.at, t.selectedAt) }
     }
+    if (faultMatrix) {
+      row.candidateDeliveries = deliveries
+      const initial = deliveries[0]
+      assert.ok(initial?.brake, 'First candidate must be eligible for the drag brake')
+      const shouldRetry = candidateRetry && ['error', '503', 'ack-lost', 'delay', 'expired', 'all-lost'].includes(candidateFault)
+      assert.equal(deliveries.length, shouldRetry ? 2 : 1, `${name}: candidate attempt count`)
+      assert.ok(deliveries.every(entry => entry.id === initial.id && entry.at === initial.at && entry.brake === initial.brake),
+        'Retry must keep the original candidate identity and timestamp')
+      assert.ok(deliveries.flatMap(entry => entry.posts).filter(post => post.deferred).length <= 1,
+        'A duplicate or delayed candidate must not open another wait')
+      if (candidateFault === 'expired' || candidateFault === 'all-lost') {
+        assert.ok(!t.deferred, 'Expired or lost candidates must not pause')
+      }
+      if (candidateFault === 'duplicate') {
+        assert.equal(deliveries[0].posts.length, 2)
+        assert.equal(deliveries[0].posts[1].deferred, false)
+      }
+      assert.equal(row.requests, 1, `${name}: exactly one native cancellation`)
+      assert.ok(!row.staleEnter && !row.wrongDirection, `${name}: no stale Enter or wrong direction`)
+      assert.ok(row.review?.success || row.correct, `${name}: correct final action on a fresh frame`)
+    }
     return row
   } finally {
     t.tail.resolve()
@@ -217,8 +308,8 @@ async function runCase({ name, steps, phrase = '改到上边', expected = 'up', 
 try {
   assert.equal((await native.ensureStarted()).fixture, 'simulated-input')
   const rows = []
-  for (let sample = 0; sample < (windowsOnly ? 5 : 1); sample++) {
-    for (const scenario of (windowsOnly ? windowsToMeasure : scenarios)) {
+  for (let sample = 0; sample < (windowsOnly ? 5 : faultMatrix ? 3 : 1); sample++) {
+    for (const scenario of (windowsOnly ? windowsToMeasure : faultMatrix ? candidateFaults : scenarios)) {
       rows.push({ sample, ...await runCase(scenario) })
     }
   }
@@ -234,6 +325,21 @@ try {
     timing: 'From first 20 ms PCM block with RMS >= 0.005. Pause = first voiceInputPending state, release = first cancel ACK. Negative onsetToPause means pause before confirmed VAD. Actions measured at ACK.',
     scoring: 'correct scores final behavior separately from prior drag commits. wrong-asr substitutes a valid wrong transcript. lost-onset drops retries and sync, lost-all also drops candidate notices. Motion before release and actual drop effects are not simulated.',
     voiceDragBrake, windowsOnly, cases: rows.length, correct: count('correct'), staleEnter: count('staleEnter'),
+    ...(candidateRetry && { voiceDragBrakeRetry: true }),
+    ...(faultMatrix && {
+      faultMatrix: true,
+      faultScoring: 'Confirmed onset and sync are absent in every row. Each fault uses the same PCM and its fixed drag step count across variants.',
+      faults: Object.fromEntries(candidateFaults.map(({ name }) => {
+        const source = rows.filter(row => row.name === name)
+        const posts = source.flatMap(row => row.candidateDeliveries.flatMap(entry => entry.posts))
+        return [name, { cases: source.length, attempts: source.reduce((n, row) => n + row.candidateDeliveries.length, 0),
+          delivered: posts.length, accepted: posts.filter(post => post.deferred).length,
+          cancelRequests: source.reduce((n, row) => n + row.requests, 0),
+          oldDragSent: source.filter(row => row.oldDragSent).length,
+          recovered: source.filter(row => row.review?.success || row.correct).length,
+          releaseMedianMs: median('releaseMs', source) }]
+      })),
+    }),
     ...(voiceDragConfirm && { voiceDragConfirm, reviewScoring: 'Top-level scores and row timings precede manual choice. Review uses the intended direction immediately, without human reaction time.',
       reviews: reviews.length, noPriorKeys: reviews.filter(r => r.noPriorKeys).length,
       freshAfterSelection: reviews.filter(r => r.fresh).length, recovered: reviews.filter(r => r.success).length,

@@ -27,7 +27,12 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, {
     } },
     async fetch(path, options) {
       if (path.includes('/voice/candidate?profile=preview&')) await onPreview?.(path, frameEnd)
-      else if (path.includes('/voice/candidate?')) await onCandidate?.(path, frameEnd)
+      else if (path.includes('/voice/candidate?')) {
+        const response = await onCandidate?.(path, frameEnd)
+        if (response?.status != null) {
+          return { ok: response.status >= 200 && response.status < 300, status: response.status, json: async () => response.body }
+        }
+      }
       if (path.includes('/voice/candidate/end?')) await onCandidateEnd?.(path, frameEnd)
       if (path.includes('/voice/candidate/resume?')) await onCandidateResume?.(path, frameEnd)
       if (path.includes('/voice/onset?')) {

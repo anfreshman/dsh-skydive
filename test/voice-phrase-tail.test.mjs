@@ -17,7 +17,7 @@ const controller = fragment('const voiceController = (() => {', 'const STATUS_ME
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
 async function fixture(enabled, scope = '', respond, {
-  early, prime = true, version, split = false, preview = false, press = false, brake,
+  early, prime = true, version, split = false, preview = false, press = false, brake, retry = false, candidateReply,
 } = {}) {
   let now = 1700000000000
   const calls = []
@@ -28,7 +28,7 @@ async function fixture(enabled, scope = '', respond, {
     API: '/skydive',
     Date: class extends Date { static now() { return now } },
     setTimeout(fn, ms) {
-      assert.ok(ms === 80 || ms === 240 || ms === 4000)
+      assert.ok(ms === 40 || ms === 80 || ms === 240 || ms === 4000)
       timers.set(fn, ms)
       return fn
     },
@@ -54,6 +54,7 @@ async function fixture(enabled, scope = '', respond, {
         ...(url.searchParams.has('brake') && { brake: url.searchParams.get('brake') }),
         ...(url.searchParams.has('joined') && { joined: url.searchParams.get('joined') }),
       })
+      if (candidateReply && url.pathname === '/skydive/voice/candidate') return candidateReply()
       if (url.pathname.endsWith('/onset') && !url.searchParams.has('cancel')) {
         return respond ? respond(calls.length) : acknowledgement(true)
       }
@@ -64,6 +65,7 @@ async function fixture(enabled, scope = '', respond, {
   voice.setVoiceSnapshot({ config: {
     voiceTurnPrefetch: enabled, voiceEarlyGuard: early, voiceSplitOnset: split,
     ...(brake !== undefined && { voiceDragBrake: brake }),
+    voiceDragBrakeRetry: retry,
   },
     voiceOnsetScope: scope, voiceCandidateVersion: version, voiceSplitOnsetEnabled: split,
     voiceCandidatePreviewEnabled: preview, voicePressEnabled: press })
@@ -175,15 +177,17 @@ for (const kind of ['single tone', 'unequal dual tone', 'white noise']) {
   })
 }
 
+const brakeFrame = Int16Array.from({ length: 320 }, (_, i) => {
+  const phase = i * Math.PI / 20
+  return 6000 * Math.sin(phase) + 3800 * Math.sin(2 * phase) +
+    3200 * Math.sin(3 * phase) + 2600 * Math.sin(5 * phase)
+})
+
 test('only opted-in harmonic speech marks a drag brake, preserving onset and WAV bytes', async () => {
   let reference
   for (const brake of [undefined, false, true]) {
     const f = await fixture(false, 'run+1', null, { ...previewOptions, brake })
-    const frame = Int16Array.from(f.tone, (_, i) => {
-      const phase = i * Math.PI / 20
-      return 6000 * Math.sin(phase) + 3800 * Math.sin(2 * phase) +
-        3200 * Math.sin(3 * phase) + 2600 * Math.sin(5 * phase)
-    })
+    const frame = brakeFrame
     f.feed(frame, 2)
     assert.equal(f.calls.length, 1)
     assert.equal(f.calls[0].path, '/skydive/voice/candidate')
@@ -204,6 +208,53 @@ test('only opted-in harmonic speech marks a drag brake, preserving onset and WAV
     assert.deepEqual(wav, reference)
   }
 })
+
+const retryFixture = (candidateReply, options = {}) => fixture(false, 'run+1', null, {
+  ...previewOptions, brake: true, retry: true, candidateReply, ...options,
+})
+
+for (const fault of ['reject', '503', 'no response']) {
+  test('drag brake retries the same candidate once after 40 ms on ' + fault, async () => {
+    const late = Promise.withResolvers()
+    const f = await retryFixture(() => {
+      if (fault === 'reject') throw new Error('lost')
+      return fault === '503' ? { ok: false, status: 503 } : late.promise
+    })
+    f.feed(brakeFrame, 2)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.calls[0].brake, '1')
+    assert.equal(f.calls.length, 1)
+    f.advance(40)
+    f.expire(40)
+    late.resolve({ ok: true })
+    await new Promise(resolve => setImmediate(resolve))
+    f.advance(40)
+    f.expire(40)
+    assert.deepEqual(f.calls, [f.calls[0], f.calls[0]])
+  })
+}
+
+for (const reason of ['ack', 'disabled', 'disabled while waiting', 'ordinary tone', 'new scope', 'expired', 'stopped', 'onset', 'pending', 'resume']) {
+  test('drag brake suppresses a pending retry after ' + reason, async () => {
+    const f = await retryFixture(() => reason === 'ack' ? { ok: true } : { ok: false }, { retry: reason !== 'disabled' })
+    f.feed(reason === 'ordinary tone' ? f.tone : brakeFrame, 2)
+    await new Promise(resolve => setImmediate(resolve))
+    if (reason === 'stopped') f.voice.stop()
+    if (reason === 'expired') f.advance(420)
+    if (reason === 'onset') f.feed(brakeFrame, 5)
+    if (reason === 'resume') { f.pause(3); f.feed(brakeFrame, 2) }
+    if (['new scope', 'pending', 'disabled while waiting'].includes(reason)) f.voice.setVoiceSnapshot({
+      voiceOnsetScope: reason === 'new scope' ? 'next' : 'run+1', voiceInputPending: reason === 'pending',
+      config: { voiceEarlyGuard: true, voiceDragBrake: true, voiceDragBrakeRetry: reason !== 'disabled while waiting' },
+    })
+    const paths = f.calls.map(c => c.path)
+    assert.equal(paths[0], '/skydive/voice/candidate')
+    if (reason === 'resume') assert.equal(paths[1], '/skydive/voice/candidate/resume')
+    f.advance(40)
+    f.expire(40)
+    assert.deepEqual(f.calls.map(c => c.path), paths)
+  })
+}
 
 test('a weak lead-in previews speech one frame early without changing the tonal candidate or WAV', async () => {
   const recordings = []

@@ -92,7 +92,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
   }
   vm.runInNewContext(source, sandbox)
   const states = [], cleanup = []
-  let first = true, idx = 0, flush, advanced, preview, press, dragBrake, dragConfirm, retryRelease
+  let first = true, idx = 0, flush, advanced, preview, press, dragBrake, dragBrakeRetry, dragConfirm, retryRelease
   const react = {
     createElement(tag, props, ...children) {
       if (tag === 'button' && children[0] === '说完了') flush = props.onClick
@@ -102,6 +102,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
       if (tag === 'input' && props?.type === 'checkbox') return props
       if (tag === 'label' && children[1]?.startsWith?.('提前一帧等待插话')) preview = children[0]
       if (tag === 'label' && children[1]?.startsWith?.('听到强音就松开拖拽')) dragBrake = { input: children[0], title: props.title }
+      if (tag === 'label' && children[1]?.startsWith?.('拖拽暂停通知未送达时重试一次')) dragBrakeRetry = { input: children[0], title: props.title }
       if (tag === 'label' && children[1]?.startsWith?.('拖拽被语音打断后手动核对方向')) dragConfirm = { input: children[0], title: props.title }
       if (tag === 'button' && props?.['aria-label']?.startsWith?.('改到')) {
         directionButtons.set(props['aria-label'], props.onClick)
@@ -124,6 +125,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
     retryRelease = undefined
     preview = undefined
     dragBrake = undefined
+    dragBrakeRetry = undefined
     dragConfirm = undefined
     directionButtons.clear()
     const output = ui.SkydiveConsoleSection()
@@ -159,6 +161,7 @@ async function setup(t, { offline = false, nativePet = false, split = false, sil
   return { ...f, speech, recognizing: recognizing.promise, post: http.post, publish, frame,
     changes, advanced: () => advanced(), preview: () => { render(); return preview },
     dragBrake: () => { render(); return dragBrake },
+    dragBrakeRetry: () => { render(); return dragBrakeRetry },
     dragConfirm: () => { render(); return dragConfirm },
     expire: () => deadline?.(),
     expirePress: () => pressDeadline?.(),
@@ -300,6 +303,26 @@ test('Windows drag brake requires takeover and every early speech guard, warns a
   await tick()
   assert.deepEqual(f.changes, [{ voiceDragBrake: true }])
   assert.equal(f.dragBrake().input.checked, true)
+})
+
+test('Windows drag brake retry is opt-in and requires the complete drag brake path', async t => {
+  const f = await setup(t, { silent: true })
+  f.advanced()
+  const config = { nativeTakeover: true, voiceMicroTurn: true, voiceInputHold: true, voiceOnsetHold: true, voiceEarlyGuard: true, voiceDragBrake: true }
+  for (const key of Object.keys(config)) {
+    f.engine.updateConfig({ ...config, [key]: false })
+    f.publish(f.engine.getSnapshot())
+    assert.equal(f.dragBrakeRetry(), undefined, key)
+  }
+  f.engine.updateConfig(config)
+  f.publish(f.engine.getSnapshot())
+  const { input, title } = f.dragBrakeRetry()
+  assert.equal(input.checked, false)
+  assert.match(title, /仅限 Windows.*40 毫秒.*用原编号重发一次/)
+  await input.onChange({ target: { checked: true } })
+  await tick()
+  assert.deepEqual(f.changes, [{ voiceDragBrakeRetry: true }])
+  assert.equal(f.dragBrakeRetry().input.checked, true)
 })
 
 test('Windows drag confirmation setting requires a protected voice direction path and saves only its flag', async t => {
