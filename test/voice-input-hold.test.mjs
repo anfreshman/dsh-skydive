@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fixture } from '../bench/voice-micro-turn.mjs'
-import { postVoice } from '../bench/voice-upload-fixture.mjs'
+import { postVoice, voiceServer } from '../bench/voice-upload-fixture.mjs'
 
 const options = { timeout: 3000 }
 function setup(t, opts = {}) {
@@ -28,6 +28,118 @@ async function pending(engine, bytes) {
   const signal = await started.promise
   return { signal, reply, resolve: text.resolve, reject: text.reject }
 }
+
+function onsetUrl(id, scope, cancel = false) {
+  return '/skydive/voice/onset?turn=' + encodeURIComponent(id) +
+    '&scope=' + encodeURIComponent(scope) + (cancel ? '&cancel=1' : '')
+}
+
+test('voice onset is opt-in and binds a recording to the running task', options, async t => {
+  const f = setup(t)
+  const { post, dispose } = voiceServer(f.engine, async () => '改到上边')
+  t.after(dispose)
+  assert.equal(f.engine.getConfig().voiceOnsetHold, false)
+  assert.equal(f.engine.updateConfig({ voiceOnsetHold: 'true' }).voiceOnsetHold, false)
+  f.engine.updateConfig({ voiceOnsetHold: true })
+  assert.equal(f.engine.getSnapshot().voiceOnsetScope, '')
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const scope = f.engine.getSnapshot().voiceOnsetScope
+  assert.ok(scope)
+  const id = 'v2_' + Date.now() + '_hold'
+  const onset = await post(onsetUrl(id, scope))
+  assert.deepEqual(onset.body, { ok: true, held: true })
+  assert.equal(f.engine.getSnapshot().voiceInputPending, true)
+  f.tail.resolve('k left\ndone stale\n')
+  await delay(35)
+  assert.deepEqual(f.actions, [])
+  const upload = await post(
+    '/skydive/voice/utterance?turn=' + encodeURIComponent(id) + '&scope=' + encodeURIComponent(scope))
+  assert.equal(upload.body.intent, 'steer')
+  assert.equal((await run.promise).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+  assert.equal(f.actions[0].expectedFrameGen, 2)
+})
+
+test('cancelling an onset is fail-closed and rejects a delayed recording', options, async t => {
+  const f = setup(t)
+  const { post, dispose } = voiceServer(f.engine, async () => '改到右边')
+  t.after(dispose)
+  f.engine.updateConfig({ voiceOnsetHold: true })
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const scope = f.engine.getSnapshot().voiceOnsetScope
+  const id = 'v2_' + Date.now() + '_cancel'
+  assert.equal((await post(onsetUrl(id, scope))).body.held, true)
+  f.tail.resolve('k left\ndone stale\n')
+  assert.equal((await post(onsetUrl(id, scope, true))).body.held, false)
+  assert.equal((await run.promise).status, 'paused_takeover')
+  assert.equal(f.engine.state.preemptReason, 'voice_input_failed')
+  const delayed = await post(
+    '/skydive/voice/utterance?turn=' + encodeURIComponent(id) + '&scope=' + encodeURIComponent(scope))
+  assert.equal(delayed.body.intent, 'stale_voice')
+  assert.deepEqual(f.actions, [])
+})
+
+for (const reason of ['invalid WAV', 'lost upload', 'disconnect', 'settings change', 'takeover']) {
+  test('recording ends safely on ' + reason, options, async t => {
+    const f = setup(t)
+    const { post, dispose } = voiceServer(f.engine, async () => assert.fail('unexpected transcription'))
+    t.after(dispose)
+    f.engine.updateConfig({ voiceOnsetHold: true })
+    const begin = f.engine.beginVoiceInputHold.bind(f.engine)
+    f.engine.beginVoiceInputHold = (target, ms) => {
+      assert.equal(ms, 32000)
+      return begin(target, reason === 'lost upload' ? 45 : ms)
+    }
+    const run = await f.engine.start('选择左边')
+    await f.ready
+    const scope = f.engine.getSnapshot().voiceOnsetScope
+    const url = onsetUrl('v2_' + Date.now() + '_guard', scope)
+    const wav = url.replace('/onset', '/utterance')
+    assert.equal((await post(url)).body.held, true)
+    assert.equal((await post(url)).body.held, false)
+    f.tail.resolve('k left\ndone stale\n')
+    if (reason === 'disconnect') dispose()
+    if (reason === 'takeover') f.engine.native.emit('preempt', { reason: 'physical_keyboard_takeover' })
+    if (reason === 'settings change') {
+      f.engine.updateConfig({ voiceOnsetHold: false })
+      assert.equal((await post(wav)).body.intent, 'stale_voice')
+    }
+    if (reason === 'invalid WAV') assert.equal((await post(wav, Buffer.alloc(128))).body.intent, 'stale_voice')
+    const result = await run.promise
+    assert.equal(result.status, 'paused_takeover')
+    assert.equal(result.voiceInputPending, false)
+    assert.deepEqual(f.actions, [])
+    const resumed = await f.engine.resume()
+    assert.notEqual(f.engine.getSnapshot().voiceOnsetScope, scope)
+    assert.equal((await post(url)).body.held, false)
+    assert.equal((await post(wav)).body.intent, 'stale_voice')
+    assert.equal((await resumed.promise).status, 'completed')
+    assert.deepEqual(f.actions.map(a => a.combo), ['right'])
+  })
+}
+
+test('out-of-order WAV and cancellation never leave an orphaned recording', options, async t => {
+  const f = setup(t)
+  const { post, dispose } = voiceServer(f.engine, async () => '改到上边')
+  t.after(dispose)
+  f.engine.updateConfig({ voiceOnsetHold: true })
+  const run = await f.engine.start('选择左边')
+  await f.ready
+  const scope = f.engine.getSnapshot().voiceOnsetScope
+  const a = onsetUrl('v2_' + Date.now() + '_cancel', scope)
+  const b = onsetUrl('v2_' + Date.now() + '_early', scope)
+  const c = onsetUrl('v2_' + Date.now() + '_keep', scope)
+  await post(a + '&cancel=1')
+  assert.equal((await post(a)).body.held, false)
+  assert.equal((await post(c)).body.held, true)
+  assert.equal((await post(b.replace('/onset', '/utterance'))).body.intent, 'steer')
+  assert.equal((await post(b)).body.held, false)
+  assert.equal((await post(c.replace('/onset', '/utterance'))).body.intent, 'stale_voice')
+  assert.equal((await run.promise).status, 'completed')
+  assert.deepEqual(f.actions.map(a => a.combo), ['up'])
+})
 
 for (const legacy of ['disabled', 'no micro-turn', 'invalid PCM']) {
   test('voice hold skips ' + legacy, options, async t => {

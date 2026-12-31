@@ -2,7 +2,7 @@ import { Readable } from 'node:stream'
 import { registerHttp } from '../lib/http.js'
 
 // Invoke the registered upload route with no network or audio devices.
-export function postVoice(engine, transcribe, wav = toneWav()) {
+export function voiceServer(engine, transcribe) {
   const http = registerHttp({
     webServer: { register: () => () => {} },
     speechToText: {
@@ -12,14 +12,23 @@ export function postVoice(engine, transcribe, wav = toneWav()) {
       transcribe,
     },
   }, { engine })
-  const req = Object.assign(Readable.from([wav]), {
-    method: 'POST', url: '/skydive/voice/utterance', headers: { 'content-type': 'audio/wav' },
-  })
-  let status, body
-  return http.handle(req, {
-    writeHead(code) { status = code },
-    end(text) { body = JSON.parse(text) },
-  }).then(() => ({ status, body })).finally(() => http.dispose())
+  async function post(url, wav = toneWav()) {
+    const req = Object.assign(Readable.from([wav]), {
+      method: 'POST', url, headers: { 'content-type': 'audio/wav' },
+    })
+    let status, body
+    await http.handle(req, {
+      writeHead(code) { status = code },
+      end(text) { body = JSON.parse(text) },
+    })
+    return { status, body }
+  }
+  return { post, dispose: http.dispose }
+}
+
+export function postVoice(engine, transcribe, wav) {
+  const http = voiceServer(engine, transcribe)
+  return http.post('/skydive/voice/utterance', wav).finally(http.dispose)
 }
 
 function toneWav() {

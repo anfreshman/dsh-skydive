@@ -15,7 +15,7 @@ const encoder = fragment('function encodePcm16Wav(', 'function downsampleTo16k('
 const controller = fragment('const voiceController = (() => {', 'const STATUS_META =')
   .replace('function process20msFrame(frame)', 'globalThis.feed = process20msFrame; function process20msFrame(frame)')
 
-async function fixture(enabled) {
+async function fixture(enabled, scope = '') {
   const calls = []
   const node = { connect() {}, disconnect() {} }
   const stream = { getTracks: () => [] }
@@ -36,12 +36,13 @@ async function fixture(enabled) {
       calls.push({
         method: options.method, path: url.pathname, phase: url.searchParams.get('phase'),
         turn: url.searchParams.get('turn'), body: options.body,
+        scope: url.searchParams.get('scope'), cancel: url.searchParams.get('cancel'),
       })
       return { ok: true, json: async () => ({ ok: true, warmed: true, intent: 'ignore' }) }
     },
   }
   const voice = vm.runInNewContext([encoder, controller, 'voiceController'].join('\n'), sandbox)
-  if (enabled) voice.setTurnPrefetch(true)
+  voice.setVoiceSnapshot({ config: { voiceTurnPrefetch: enabled }, voiceOnsetScope: scope })
   assert.equal((await voice.start()).ok, true)
   const silence = new Int16Array(320)
   // Let the filter settle before the first silent frame so the count is exact.
@@ -79,6 +80,32 @@ function utterance(call, turn, frameCount) {
 
 // 15 pre-roll frames include onset and the remaining five follow it.
 const phraseFrames = 20
+
+test('speech onset spans mid-sentence silence and retains original scope until upload', async () => {
+  const { calls, pause, speak, voice } = await fixture(true, 'first_run')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].path, '/skydive/voice/onset')
+  assert.match(calls[0].turn, /^v2_/)
+  pause(17)
+  speak(8)
+  voice.setVoiceSnapshot({ config: { voiceTurnPrefetch: true }, voiceOnsetScope: 'replacement' })
+  pause(23)
+  assert.equal(calls.length, 1)
+  pause(1)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].scope, 'first_run')
+  utterance(calls[1], calls[0].turn, phraseFrames + 17 + 8 + 24)
+})
+
+test('stopping during speech cancels only the current recording', async () => {
+  const { calls, voice } = await fixture(false, 'active')
+  voice.stop()
+  voice.stop()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].path, '/skydive/voice/onset')
+  assert.equal(calls[1].turn, calls[0].turn)
+  assert.equal(calls[1].cancel, '1')
+})
 
 test('default VAD warms at onset and posts a plain WAV after 24 silent frames', async () => {
   const { calls, pause } = await fixture(false)
