@@ -1,4 +1,4 @@
-# Windows only. In-memory synthesis and recognition with a fixed grammar.
+# Windows only. Independent recognizers keep fixed choices out of dictation.
 # No microphone, audio playback, external provider, or audio files.
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -7,6 +7,7 @@ $zh = [Globalization.CultureInfo]::GetCultureInfo('zh-CN')
 $format = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
 $synth = [System.Speech.Synthesis.SpeechSynthesizer]::new()
 $asr = [System.Speech.Recognition.SpeechRecognitionEngine]::new($zh)
+$dictation = $null
 try {
     $synth.SelectVoice('Microsoft Huihui Desktop')
     $builder = [System.Speech.Recognition.GrammarBuilder]::new()
@@ -25,17 +26,26 @@ try {
                 $reply = @{ pcm = [Convert]::ToBase64String($stream.ToArray()) }
             } finally { $stream.Dispose() }
         } else {
+            $recognizer = $asr
+            if ($request.dictation -eq $true) {
+                if ($null -eq $dictation) {
+                    $dictation = [System.Speech.Recognition.SpeechRecognitionEngine]::new($zh)
+                    $dictation.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+                }
+                $recognizer = $dictation
+            }
             $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($request.wav))
             try {
-                $asr.SetInputToWaveStream($stream)
-                $heard = $asr.Recognize([TimeSpan]::FromSeconds(4))
-                $asr.SetInputToNull()
+                $recognizer.SetInputToWaveStream($stream)
+                $heard = $recognizer.Recognize([TimeSpan]::FromSeconds(4))
+                $recognizer.SetInputToNull()
                 $reply = @{ text = $heard.Text; confidence = $heard.Confidence }
             } finally { $stream.Dispose() }
         }
         [Console]::WriteLine((ConvertTo-Json -Compress -InputObject $reply))
     }
 } finally {
+    if ($null -ne $dictation) { $dictation.Dispose() }
     $synth.Dispose()
     $asr.Dispose()
 }

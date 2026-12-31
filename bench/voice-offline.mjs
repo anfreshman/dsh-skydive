@@ -8,6 +8,7 @@ import { voiceServer } from './voice-upload-fixture.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const interrupted = process.argv.includes('--interrupted')
+const dictation = process.argv.includes('--dictation')
 const gapMs = process.argv.includes('--gap-240') ? 240 : 200
 const noticeDelayMs = interrupted && process.argv.includes('--delayed') ? 40 : 0
 const candidateGuard = interrupted || process.argv.includes('--candidate')
@@ -38,7 +39,33 @@ async function speech(request) {
   }
 }
 
+// Diagnostic replay only. Find a single internal 160–240 ms stretch of
+// digital silence in the onset without using the insertion point or phrase.
+// This intentionally cannot repair ordinary noisy microphone recordings.
+function replayWithoutDropout(wav) {
+  const frame = 640
+  const zero = Buffer.alloc(frame)
+  const runs = []
+  let start = null
+  for (let i = 44; i + frame <= wav.length; i += frame) {
+    if (wav.subarray(i, i + frame).equals(zero)) {
+      start ??= i
+    } else if (start !== null) {
+      if (start > 44 && i - start >= 8 * frame) runs.push([start, i])
+      start = null
+    }
+  }
+  if (runs.length !== 1) return null
+  const [[a, b]] = runs
+  if (a < 44 + 2 * frame || a > 44 + 6 * frame || b - a > 12 * frame || b + 4 * frame > wav.length) return null
+  const copy = Buffer.concat([wav.subarray(0, a), wav.subarray(b)])
+  copy.writeUInt32LE(copy.length - 8, 4)
+  copy.writeUInt32LE(copy.length - 44, 40)
+  return copy
+}
+
 async function trial(phrase, expectedKey, source, version, split = false) {
+  const expectedIntent = !expectedKey ? 'stop' : phrase.startsWith('改到') ? 'steer' : 'soft_ignored'
   let pcm = source
   const f = fixture({ enabled: true })
   f.engine.updateConfig({ voiceInputHold: true, voiceFastDirection: true, voiceFastStop: true,
@@ -60,7 +87,7 @@ async function trial(phrase, expectedKey, source, version, split = false) {
   const server = voiceServer(f.engine, async ({ audio }) => {
     assert.equal(f.engine.getSnapshot().voiceInputPending, true)
     if (!early) f.tail.resolve('k enter\ndone stale\n')
-    heard = await speech({ wav: audio.toString('base64') })
+    heard = await speech({ wav: audio.toString('base64'), dictation })
     asrEnd = performance.now()
     return heard.text
   })
@@ -105,7 +132,7 @@ async function trial(phrase, expectedKey, source, version, split = false) {
       await oldReply
       const keys = f.actions.map(a => a.combo)
       await f.engine.stop()
-      return { phrase, version, split, cutMs: cut / 32, notices, deliveries, keys, stale: keys.includes('enter'),
+      return { phrase, version, split, expectedIntent, cutMs: cut / 32, notices, deliveries, keys, stale: keys.includes('enter'),
         missedOnset: !onset, prefixRetained: false, passed: false }
     }
     const { wav, path } = upload
@@ -122,10 +149,18 @@ async function trial(phrase, expectedKey, source, version, split = false) {
     }
     const start = performance.now()
     const { body } = await server.post(path, wav)
+    assert.equal(body.ok, true, body.error)
+    assert.ok(heard && Object.hasOwn(heard, 'text'), 'Missing recognition response')
     const result = await run.promise
     const keys = f.actions.map(a => a.combo)
-    const expectedIntent = !expectedKey ? 'stop' : phrase.startsWith('改到') ? 'steer' : 'soft_ignored'
+    // Score the identical upload after the task. The reference recognizer
+    // never contributes words or extra latency to the action path.
+    const reference = dictation ? await speech({ wav: wav.toString('base64') }) : null
+    const copy = dictation && interrupted ? replayWithoutDropout(wav) : null
+    const replay = copy ? await speech({ wav: copy.toString('base64'), dictation: true }) : null
     return { phrase, heard: heard?.text, confidence: heard?.confidence, intent: body.intent, status: result.status, keys,
+      ...(dictation && { fixedHeard: reference.text, expectedIntent }),
+      ...(copy && { removedMs: (wav.length - copy.length) / 32, replayHeard: replay.text }),
       pcmMs: pcm.length / 32, uploadMs: (wav.length - 44) / 32, asrMs: body.stt?.sttMs,
       ...(candidateGuard && { notices }),
       ...(interrupted && { version, split, deliveries, cutMs: cut / 32,
@@ -155,17 +190,20 @@ try {
       rows.push(await trial(phrase, key, source, version, split))
     }
   }
+  const grammar = dictation ? 'unrestricted zh-CN dictation' : 'eight fixed choices'
   console.log(JSON.stringify({
     scope: early
-      ? 'Huihui synthetic speech paced at 20 ms/frame, actual VAD, in-process onset and WAV handlers, Windows ASR with eight fixed choices. Mock actions and model. No microphone. Times from PCM start exclude synthesis.'
-      : 'Huihui synthetic speech, client VAD in virtual time, upload handler, Windows offline ASR with eight fixed choices. Mock actions and model. No microphone. Times exclude synthesis and VAD.',
+      ? 'Huihui synthetic speech paced at 20 ms/frame, actual VAD, in-process onset and WAV handlers, Windows ASR with ' + grammar + '. Mock actions and model. No microphone. Times from PCM start exclude synthesis.'
+      : 'Huihui synthetic speech, client VAD in virtual time, upload handler, Windows offline ASR with ' + grammar + '. Mock actions and model. No microphone. Times exclude synthesis and VAD.',
+    ...(dictation && { reference: 'Fixed grammar replays the same WAV after the task, for transcription comparison only. Unmatched intents use a scripted ignore response.' }),
+    ...(dictation && interrupted && { replay: 'Where detected, remove one all-zero onset dropout on a copy for post-task dictation only. No replay result controls an action.' }),
     ...(interrupted && { noticeDelayMs, gapMs }),
     ...(candidateGuard && { timing: interrupted
       ? gapMs + ' ms silence spliced after the first candidate. Stale Enter scheduled 70 ms after candidate, stream remains open. Compare v1, v2 and v2 with split onset on identical PCM. Includes misses.'
       : 'Candidate lead relative to ordinary onset. Old model reply scheduled 50 ms after ordinary onset, not a test of earlier replies.' }),
     rows,
   }, null, 2))
-  if (!interrupted) assert.ok(rows.every(row => row.passed))
+  if (!interrupted && !dictation) assert.ok(rows.every(row => row.passed))
 } finally {
   child.stdin.end()
 }
