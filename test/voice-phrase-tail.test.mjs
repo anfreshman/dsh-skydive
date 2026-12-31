@@ -485,6 +485,78 @@ for (const age of [420, 421]) {
   })
 }
 
+function noiseFrame() {
+  const noise = new Int16Array(320)
+  let seed = 271828
+  for (let i = 0; i < 240; i += 3) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    noise.fill((seed >>> 16) / 4 - 8192, i, i + 3)
+  }
+  return noise
+}
+
+// A voiced consonant can take most of the returning syllable to settle.
+// Three non-periodic frames then two harmonics put the first common
+// period at frame five. No microphone or speech synthesizer is required.
+for (const mode of ['late pitch', 'at deadline', 'past deadline', 'weak attack', 'no pitch',
+  'single tone', 'fifth frame beep', 'one gap', 'disabled', 'partial onset', 'rising', 'steady', 'no decay']) {
+  test('late split pitch: ' + mode, async () => {
+    const f = await fixture(false, 'active', null, {
+      early: true, prime: false, version: 2, split: mode !== 'disabled',
+    })
+    const noise = noiseFrame()
+    if (mode !== 'partial onset') f.speak(1, true)
+    f.speak(2)
+    f.pause(12)
+    if (mode === 'one gap') {
+      f.feed(noise, 1)
+      f.pause(1)
+    }
+    const gains = mode === 'no decay' ? [1, 1.5, 2] : [2.4, 2, 1.6]
+    const attack = gains.map(g => noise.map(x => x * g / (mode === 'weak attack' ? 8 : 1)))
+    for (const part of attack) f.feed(part, 1)
+    const fourth = (mode === 'single tone' ? f.tone : f.harmonic).map(x => x * 0.7)
+    f.feed(fourth, 1)
+    assert.equal(f.voice.getState().speaking, false)
+    if (mode.endsWith('deadline')) f.advance(mode === 'at deadline' ? 80 : 81)
+    const tail = mode === 'no pitch' ? noise : mode === 'fifth frame beep' ? f.tone : fourth
+    const fifth = tail.map(x => x * (mode === 'rising' ? 2 : mode === 'steady' ? 1 : 0.23))
+    f.feed(fifth, 1)
+    const joined = mode === 'late pitch' || mode === 'at deadline'
+    assert.equal(f.voice.getState().speaking, joined)
+    if (joined) {
+      assert.equal(f.calls.at(-1).joined, '1')
+      assert.equal(f.voice.flushNow(), true)
+      const wav = f.calls.at(-1)
+      assert.equal(wav.joined, '1')
+      utterance(wav, f.calls.at(-2).turn, 20)
+      const pcm = Buffer.from(wav.body).subarray(44)
+      assert.deepEqual(pcm.subarray(15 * 640), Buffer.concat([...attack, fourth, fifth].map(a => Buffer.from(a.buffer))))
+    } else {
+      assert.equal(f.voice.flushNow(), false)
+      assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
+    }
+  })
+}
+
+test('fifth-frame split evidence rejects continuous dual-tone prompts after noise', async () => {
+  for (const low of [697, 770, 852, 941]) for (const high of [1209, 1336, 1477]) {
+    const f = await fixture(false, 'active', null, { early: true, prime: false, version: 2, split: true })
+    const dual = Int16Array.from({ length: 640 }, (_, i) =>
+      3900 * Math.sin(2 * Math.PI * low * i / 16000) +
+      3900 * Math.sin(2 * Math.PI * high * i / 16000))
+    f.speak(1, true)
+    f.speak(2)
+    f.pause(12)
+    f.feed(noiseFrame(), 3)
+    f.feed(dual.slice(0, 320), 1)
+    f.feed(dual.slice(320), 1)
+    assert.equal(f.voice.getState().speaking, false)
+    f.pause(25)
+    assert.ok(f.calls.every(c => c.path.includes('/candidate') && !c.body))
+  }
+})
+
 test('split onset keeps the conservative two-frame and weak-return boundaries', async () => {
   for (const scenario of ['two-frame', 'weak-return', 'aperiodic-return', 'beep', 'fading beep']) {
     const f = await fixture(false, 'active', null, {
@@ -505,13 +577,7 @@ test('split onset keeps the conservative two-frame and weak-return boundaries', 
       else if (scenario === 'fading beep') {
         for (const gain of [1, 0.8, 0.6, 0.4]) f.feed(f.tone.map(x => x * gain), 1)
       } else {
-        const noise = new Int16Array(320)
-        let seed = 271828
-        for (let i = 0; i < 240; i += 3) {
-          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-          noise.fill((seed >>> 16) / 4 - 8192, i, i + 3)
-        }
-        f.feed(noise, 4)
+        f.feed(noiseFrame(), 4)
       }
     }
     assert.equal(f.voice.getState().speaking, false)

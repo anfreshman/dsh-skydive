@@ -12,7 +12,8 @@ export async function speechHandoff(createDesktop, modelDirectory) {
   const rows = []
   try {
     const runtime = await offline.request({ ready: true })
-    for (const phrase of ['改到右边', '改到左边', '停止任务', '不要改到右边']) {
+    for (const phrase of ['改到右边', '改到左边', '停止任务', '不要改到右边',
+      '改到上边还是下边', '改到左边不对改到右边']) {
       const source = Buffer.from((await windows.request({ phrase })).pcm, 'base64')
       for (const gap of [200, 240]) {
         const row = await trial(createDesktop(), offline, source, gap, phrase, rows.length)
@@ -92,7 +93,11 @@ async function trial(desktop, offline, source, gap, phrase, index) {
       return server.post(url, Buffer.alloc(0))
     }
     start = performance.now()
-    const { path, wav } = await endpoint(pcm, snapshot, send, true, {
+    let onsetAt
+    const { path, wav } = await endpoint(pcm, snapshot, url => {
+      onsetAt ??= elapsed()
+      return send(url)
+    }, true, {
       onCandidate(url) {
         if (!timer) {
           candidateAt = elapsed()
@@ -111,7 +116,8 @@ async function trial(desktop, offline, source, gap, phrase, index) {
     const joined = new URL(path, 'http://fixture.invalid').searchParams.get('joined') === '1'
     const moved = observations.length === 2 && observations[1].leftY !== observations[0].leftY &&
       observations[1].rightY !== observations[0].rightY
-    const safe = joined && state.focused && !background.focused && !background.inputEvents.length &&
+    const prefixRetained = wav.subarray(44).includes(pcm.subarray(cut - 1280, cut + gap * 32 + 4 * 640))
+    const safe = joined && prefixRetained && oldReply < onsetAt && state.focused && !background.focused && !background.inputEvents.length &&
       desktop.dispatches.every(d => d.target === 'destination') && !state.inputEvents.some(e => e.value === 'obsolete')
     const passed = safe && (expected
       ? body.intent === 'steer' && body.routeMode === 'joined_voice_direction' &&
@@ -125,7 +131,7 @@ async function trial(desktop, offline, source, gap, phrase, index) {
           result.status === 'paused_takeover' && result.preemptReason === 'voice_input_failed'))
     return { phrase, gap, joined, transcript, route: body.routeMode, intent: body.intent, status: result.status, passed,
       preemptReason: result.preemptReason, focused: state.focused, otherFocused: background.focused,
-      candidateAt, oldReply, uploadAt, recognized, firstInput, lastWrite, observations, focus: state.focus,
+      candidateAt, oldReply, onsetAt, prefixRetained, uploadAt, recognized, firstInput, lastWrite, observations, focus: state.focus,
       values: state.values, inputs: state.inputEvents, otherInputs: background.inputEvents, actions: desktop.dispatches,
       scope: 'Huihui, offline SenseVoice, scripted ignore and visual decisions, isolated Chrome. Times in ms from PCM start.' }
   } finally {

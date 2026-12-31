@@ -10,12 +10,14 @@ const voiceSource = client.slice(client.indexOf('function encodePcm16Wav('), cli
 // Simulated 20 ms frames use the real client VAD, pre-roll and encoder.
 export async function endpoint(pcm, snapshot, onStart, paced = false, {
   onSync, onCandidate, onCandidateEnd, onCandidateResume, flushAfterMs, expectUploads = 1, allowMiss = false,
+  frameClock = false,
 } = {}) {
   const uploads = []
   let frameEnd = 0
   const node = { connect() {}, disconnect() {} }
   const sandbox = {
     API: '/skydive',
+    ...(frameClock && { Date: class extends Date { static now() { return 1700000000000 + frameEnd / 16 } } }),
     setTimeout, clearTimeout,
     navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
     window: { AudioContext: class {
@@ -25,10 +27,10 @@ export async function endpoint(pcm, snapshot, onStart, paced = false, {
     } },
     async fetch(path, options) {
       if (path.includes('/voice/candidate?')) await onCandidate?.(path, frameEnd)
-      if (path.includes('/voice/candidate/end?')) await onCandidateEnd?.(path)
-      if (path.includes('/voice/candidate/resume?')) await onCandidateResume?.(path)
+      if (path.includes('/voice/candidate/end?')) await onCandidateEnd?.(path, frameEnd)
+      if (path.includes('/voice/candidate/resume?')) await onCandidateResume?.(path, frameEnd)
       if (path.includes('/voice/onset?')) {
-        const { status, body } = await onStart(path)
+        const { status, body } = await onStart(path, frameEnd)
         return { ok: status === 200, json: async () => body }
       }
       if (path.endsWith('/pet/sync')) await onSync?.(path, options.body)
