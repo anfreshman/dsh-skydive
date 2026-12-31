@@ -66,6 +66,47 @@ test('Windows guard bounds queued input without putting expiry on wait or cleanu
   for (const request of writes.slice(-3)) assert.equal('inputDeadlineMs' in request, false)
 })
 
+test('cancel overtakes a pending guarded act but keeps its original ordering by id', async () => {
+  const { bridge, writes } = recordingBridge('win32')
+  await bridge.armGuard({ nativeTakeover: true })
+  const ready = Promise.withResolvers()
+  bridge.ensureStarted = () => ready.promise
+  const old = bridge.act({ action: 'key', combo: 'enter' })
+  const cancel = bridge.cancelInputs(7)
+  assert.equal(writes.at(-1).cmd, 'cancel_inputs')
+  ready.resolve()
+  await Promise.all([old, cancel])
+  await bridge.act({ action: 'key', combo: 'up' })
+  const [, marker, before, after] = writes
+  assert.deepEqual(marker, { id: marker.id, cmd: 'cancel_inputs', guardId: 7 })
+  assert.equal(before.combo, 'enter')
+  assert.equal(after.combo, 'up')
+  assert.ok(before.id < marker.id && marker.id < after.id)
+})
+
+test('stop sends cancellation before disarm and cannot reuse a retired guard', async () => {
+  const { bridge, writes } = recordingBridge('win32')
+  await bridge.armGuard({ nativeTakeover: true })
+  await Promise.all([bridge.cancelInputs(7), bridge.disarmGuard()])
+  assert.deepEqual(writes.map(r => r.cmd), ['arm_guard', 'cancel_inputs', 'disarm_guard'])
+  await assert.rejects(bridge.cancelInputs(7))
+  assert.equal(writes.length, 3)
+})
+
+test('cancel never starts a daemon or targets a different process or guard', async () => {
+  const { bridge, writes } = recordingBridge('win32')
+  await bridge.armGuard({ nativeTakeover: true })
+  let starts = 0
+  bridge.ensureStarted = async () => { starts++ }
+  for (const id of [0, 8, '7', undefined]) await assert.rejects(bridge.cancelInputs(id))
+  bridge.proc = { ...bridge.proc }
+  await assert.rejects(bridge.cancelInputs(7))
+  bridge.proc = null
+  await assert.rejects(bridge.cancelInputs(7))
+  assert.equal(starts, 0)
+  assert.equal(writes.length, 1)
+})
+
 test('non-Windows bridges do not serialize an input deadline for type', async () => {
   const { bridge, writes } = recordingBridge('darwin')
   await bridge.send('act', { action: 'type', text: 'cedar' }, 1000)

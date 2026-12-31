@@ -601,3 +601,43 @@ powershell.exe -NoProfile -File bench/clipboard-guard.ps1
 node --test test/native-type-deadline.test.mjs test/native-takeover.test.mjs test/native-shutdown.test.mjs
 npm run test:isolated
 ```
+
+## v31 Windows 原生取消与释放确认
+
+启用 Windows 原生接管并取得有效 `guardId` 后，「先停再说」、语音插话或停止任务可向桥接发出 `cancel_inputs`。独立读取线程登记当前 guard 的取消，在后续输入检查点拦截旧动作提交，并唤醒可中断等待。串行线程仍负责实际输入和释放。已排队的旧动作会被拒绝，旧取消也不能影响更换后的 guard。串行线程仅释放程序仍持有的按键和鼠标按钮，确认后返回 `ok: true` 和 `released: true`。
+
+「先停再说」须收到上述确认后才显示已暂停。语音纠偏须等旧输入释放，再重新采屏。释放无法确认时保持暂停并提示检查输入，只能在出现提示后由用户重试恢复。文本中断后重新核对字段，避免直接追加。输入法或剪贴板恢复失败会单独提示，即使按键已释放。已经交给系统的输入无法撤回，释放鼠标按钮也可能完成拖放。
+
+### 本地管道对照
+
+真实 JS 到 C# 管道，模拟拖拽及排队点击，每组 100 次。取消耗时从 JS 请求发出到收到相关确认，单位为 ms。
+
+| 组别 | 仍提交的旧输入 | 取消确认中位数 | p95 | 最大值 |
+| --- | ---: | ---: | ---: | ---: |
+| 不取消 | 200/200 | — | — | — |
+| 取消，固定等待 | 0/200 | 29.24 | 30.82 | 31.34 |
+| 取消，唤醒等待 | 0/200 | 0.47 | 0.77 | 1.94 |
+
+两个取消组共确认释放被模拟持有的按钮 200 次，三组的后续新动作均通过（300/300）。详见 [管道结果](../../../outputs/skydive-v31-pipe.json)。
+
+补充的真实引擎整合试验把 SkydiveEngine、JS 桥接和上述 C# 管道串在一起，使用脚本模型和模拟画面交替测试 50 次“先收到取消确认”和 50 次“语音纠偏先到”。100/100 次均先看到释放确认，再采集第 2 帧并执行新方向，旧拖拽没有继续提交，完成时没有残留按钮。每次暂停期间只发出一个取消请求。结果见 [引擎整合结果](../../../outputs/skydive-v31-engine.json)。该试验没有麦克风、真人动作或真实桌面。
+
+[读取器试验](../../../outputs/skydive-v31-reader.json)复用生产读取器和串行分发器，使用内存输入与模拟释放。正常、取消、EOF、读取异常、关闭、队列满六种路径各重复 100 次，结果一致。取消时先释放，再报告旧动作取消，随后新动作正常执行。后四种异常路径也在试验中确认释放。[接管专项](../../../outputs/skydive-v31-takeover.json)通过 110/110，覆盖键鼠、文本、拖拽、焦点、输入法与释放重试。[剪贴板专项](../../../outputs/skydive-v31-clipboard.txt)通过 34/34，[隔离套件](../../../outputs/skydive-v31-isolated-tests.txt)通过 667/667。Windows 原生源码已编译。
+
+复测时，固定等待和唤醒等待的取消确认中位数分别为 29.42 ms 和 0.43 ms，p95 分别为 30.61 ms 和 0.59 ms，最大值分别为 31.38 ms 和 5.97 ms。两种取消组依然没有提交旧输入。详见 [复测记录](../../../outputs/skydive-v31-pipe-recheck.json)。
+
+首次试验中，先收到释放确认的 50 轮共发出 100 个取消请求。改为仅在同一次连续暂停内复用确认后，该组共发出 50 个。恢复后即使接管编号没变，下次插话也要重新取消。单独的连续打断测试核对了这一点。
+
+本轮使用模拟系统输入，未在真实 Windows 桌面执行原生动作，也未测真人麦克风、生产模型或跨应用行为。管道耗时仅代表局部确认，不能作为从用户开口到暂停的时延。
+
+在插件目录运行以下命令。管道基准会自动调用 Windows PowerShell，三项 `.ps1` 命令也须在 Windows 上运行。
+
+```powershell
+node bench/native-cancel-pipe.mjs
+node bench/native-cancel-engine.mjs
+powershell.exe -NoProfile -File bench/native-cancel-reader.ps1 -Repeat 100
+powershell.exe -NoProfile -File bench/native-takeover.ps1
+powershell.exe -NoProfile -File bench/clipboard-guard.ps1
+node --test test/native-voice-cancel.test.mjs test/native-type-deadline.test.mjs test/native-takeover.test.mjs test/native-shutdown.test.mjs test/voice-progress-ui.test.mjs
+npm run test:isolated
+```

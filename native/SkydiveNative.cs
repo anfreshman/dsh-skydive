@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -23,6 +24,12 @@ namespace SkydiveNative
 
         // Only short state transitions here. Hooks never wait on stdout or SendInput.
         private static readonly object GuardLock = new object();
+        // stdin is observed independently so a cancel request can mark the
+        // currently running action while the serial command worker is busy.
+        private static volatile int _cancelGuardId = 0;
+        private static volatile int _cancelBeforeId = 0;
+        private static int _currentActionId = 0;
+        private static volatile string _inputStreamFailure;
         private static readonly Queue<Dictionary<string, object>> PendingPreempts = new Queue<Dictionary<string, object>>();
         private static int _guardId;
         private static long _stopChordUntil;
@@ -500,20 +507,47 @@ namespace SkydiveNative
                 }
             });
 
-            string line;
-            while (_running == 1 && (line = Console.ReadLine()) != null)
+            try { ServeCommands(); }
+            catch (IOException) { } // stdout can close while reporting a result.
+            finally
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                _running = 0;
+                Interlocked.Exchange(ref _armed, 0);
+                ReleaseAllInputs();
+                try { if (_overlayHost != null) _overlayHost.Dispose(); } catch { }
+                try { if (_petHost != null) _petHost.Dispose(); } catch { }
+                if (_hookThreadId != 0)
+                {
+                    try { PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); } catch { }
+                }
+            }
+        }
+
+        private static void ServeCommands()
+        {
+            var commands = new BlockingCollection<Dictionary<string, object>>(256);
+            var commandReader = new Thread(() => ReadCommands(commands))
+            {
+                IsBackground = true,
+                Name = "SkydiveCommandReader"
+            };
+            commandReader.Start();
+
+            foreach (var req in commands.GetConsumingEnumerable())
+            {
+                // Never drain old actions after the parent disappears or the
+                // reader can no longer keep up with cancellation requests.
+                if (_inputStreamFailure != null && GetString(req, "cmd", "") != "shutdown") continue;
                 int reqId = 0;
                 try
                 {
-                    var req = Json.Deserialize<Dictionary<string, object>>(line);
+                    string readerError = GetString(req, "__readerError", "");
+                    if (readerError.Length > 0) throw new InvalidOperationException(readerError);
                     reqId = GetInt(req, "id", 0);
                     string cmd = GetString(req, "cmd", "");
                     var result = HandleCommand(cmd, req);
                     result["id"] = reqId;
                     Emit(result);
-                    if (cmd == "shutdown") break;
                 }
                 catch (Exception ex)
                 {
@@ -525,15 +559,48 @@ namespace SkydiveNative
                     });
                 }
             }
+        }
 
-            _running = 0;
-            Interlocked.Exchange(ref _armed, 0);
-            ReleaseAllInputs();
-            try { if (_overlayHost != null) _overlayHost.Dispose(); } catch { }
-            try { if (_petHost != null) _petHost.Dispose(); } catch { }
-            if (_hookThreadId != 0)
+        private static void ReadCommands(BlockingCollection<Dictionary<string, object>> commands)
+        {
+            try
             {
-                try { PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); } catch { }
+                var parser = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+                string line;
+                while (_running == 1 && (line = Console.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    Dictionary<string, object> req;
+                    try
+                    {
+                        req = parser.Deserialize<Dictionary<string, object>>(line);
+                        if (req == null) throw new InvalidOperationException("invalid_request");
+                        req.Remove("__readerError");
+                        ObserveInputCancel(req);
+                    }
+                    catch (Exception ex)
+                    {
+                        req = new Dictionary<string, object>
+                        {
+                            { "__readerError", ex.Message }, { "id", 0 }
+                        };
+                    }
+                    bool shutdown = GetString(req, "cmd", "") == "shutdown";
+                    if (shutdown) _inputStreamFailure = "input_shutdown";
+                    if (!commands.TryAdd(req))
+                    {
+                        _inputStreamFailure = "input_queue_full";
+                        break;
+                    }
+                    if (shutdown) break;
+                }
+            }
+            catch (IOException) { } // A disconnected parent closes the command stream.
+            finally
+            {
+                if (_inputStreamFailure == null) _inputStreamFailure = "input_disconnected";
+                lock (GuardLock) { Monitor.PulseAll(GuardLock); }
+                commands.CompleteAdding();
             }
         }
 
@@ -753,11 +820,69 @@ namespace SkydiveNative
             if (_armed < 0) throw new OperationCanceledException("input_preempted");
         }
 
-        private static void CheckInputDeadline()
+        // Called only by the stdin reader. It records intent and never touches
+        // SendInput or releases keys. The serial worker performs the release.
+        private static void ObserveInputCancel(Dictionary<string, object> req)
+        {
+            if (!string.Equals(GetString(req, "cmd", ""), "cancel_inputs", StringComparison.Ordinal)) return;
+            int guardId = GetInt(req, "guardId", 0);
+            int cancelId = GetInt(req, "id", 0);
+            if (guardId <= 0 || cancelId <= 0) return;
+            lock (GuardLock)
+            {
+                if (_armed != 1 || _guardId != guardId) return;
+                if (_cancelGuardId != guardId || cancelId > _cancelBeforeId)
+                {
+                    _cancelGuardId = guardId;
+                    _cancelBeforeId = cancelId;
+                    Monitor.PulseAll(GuardLock);
+                }
+            }
+        }
+
+        private static void CheckInputCancellation()
+        {
+            string failure = _inputStreamFailure;
+            if (failure != null) throw new OperationCanceledException(failure);
+            int actionId = _currentActionId;
+            if (actionId <= 0) return;
+            lock (GuardLock)
+            {
+                if (_armed == 1 && _cancelGuardId == _guardId && _cancelBeforeId > 0 &&
+                    actionId < _cancelBeforeId)
+                    throw new OperationCanceledException("input_cancelled");
+            }
+        }
+
+        private static void CheckInputDeadline(bool releasePending = false)
         {
             CheckTakeover();
-            if (_inputDeadlineMs > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _inputDeadlineMs)
+            CheckInputCancellation();
+            if (!releasePending && _inputDeadlineMs > 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _inputDeadlineMs)
                 throw new OperationCanceledException("input_deadline_exceeded");
+        }
+
+        // A wakeup is only a hint. Check the guard and request id under the
+        // same lock before sleeping so a cancellation cannot slip through.
+        private static void WaitInputDelay(int ms, bool releasePending = false)
+        {
+            if (!_nativeTakeover)
+            {
+                Thread.Sleep(ms);
+                return;
+            }
+            int start = Environment.TickCount;
+            lock (GuardLock)
+            {
+                int remaining = ms;
+                while (remaining > 0)
+                {
+                    CheckInputDeadline(releasePending);
+                    if (!Monitor.Wait(GuardLock, remaining)) break;
+                    remaining = ms - unchecked(Environment.TickCount - start);
+                }
+                CheckInputDeadline(releasePending);
+            }
         }
 
         private static void CheckTypeTarget()
@@ -905,6 +1030,7 @@ namespace SkydiveNative
                 bool upgrade = _armed != 1 && reason == "hotkey_abort" && now <= _stopChordUntil;
                 if (_armed != 1 && !upgrade) return;
                 if (!upgrade) _armed = -1;
+                Monitor.PulseAll(GuardLock);
                 _stopChordUntil = reason == "physical_keyboard_takeover" ? now + 1200 : 0;
                 _hasMouseAnchor = 0;
                 PendingPreempts.Enqueue(new Dictionary<string, object>
@@ -975,6 +1101,8 @@ namespace SkydiveNative
                     lock (GuardLock)
                     {
                         _guardId = GetInt(req, "id", 0);
+                        _cancelGuardId = 0;
+                        _cancelBeforeId = 0;
                         _armed = 1;
                     }
                     return new Dictionary<string, object> { { "ok", true }, { "armed", true }, { "guardId", _guardId }, { "nativeTakeover", _nativeTakeover } };
@@ -986,6 +1114,15 @@ namespace SkydiveNative
 
                 case "release_inputs":
                     return new Dictionary<string, object> { { "ok", ReleaseAllInputs() } };
+
+                case "cancel_inputs":
+                {
+                    if (_armed != 1 || _guardId <= 0 || GetInt(req, "guardId", -1) != _guardId || GetInt(req, "id", 0) <= 0)
+                        return new Dictionary<string, object> { { "ok", false }, { "error", "input_guard_expired" } };
+                    if (!ReleaseAllInputs())
+                        return new Dictionary<string, object> { { "ok", false }, { "released", false }, { "error", "input_release_failed" } };
+                    return new Dictionary<string, object> { { "ok", true }, { "released", true } };
+                }
 
                 case "capture":
                     return HandleCapture(req);
@@ -1002,6 +1139,7 @@ namespace SkydiveNative
                         if ((_nativeTakeover || req.ContainsKey("guardId")) &&
                             (_armed != 1 || _guardId <= 0 || GetInt(req, "guardId", -1) != _guardId))
                             return new Dictionary<string, object> { { "ok", false }, { "error", "input_guard_expired" } };
+                        _currentActionId = GetInt(req, "id", 0);
                         string requestedAction = GetString(req, "action", "");
                         // Check the serial queue before any side effect. Every
                         // subsequent non-release SendTracked checks it again.
@@ -1031,6 +1169,7 @@ namespace SkydiveNative
                     }
                     finally
                     {
+                        _currentActionId = 0;
                         _inputDeadlineMs = 0;
                         _typeExpectedFgHandle = "";
                         _typeExpectedFocus = IntPtr.Zero;
@@ -1297,7 +1436,7 @@ namespace SkydiveNative
                     if (attachedTgt) AttachThreadInput(curTid, tgtTid, false);
                     if (attachedFg) AttachThreadInput(curTid, fgTid, false);
                 }
-                Thread.Sleep(110);
+                WaitInputDelay(110);
                 return GetForegroundWindow() == hWnd || IsWindowVisible(hWnd);
             }
             catch (OperationCanceledException) { throw; }
@@ -2807,9 +2946,9 @@ namespace SkydiveNative
             if (x >= 0 && y >= 0)
             {
                 MoveNorm(x, y);
-                Thread.Sleep(15);
+                WaitInputDelay(15);
                 SendMouseClick("left", 1);
-                Thread.Sleep(130);
+                WaitInputDelay(130);
             }
 
             string target = (optionText ?? "").Trim();
@@ -2855,6 +2994,7 @@ namespace SkydiveNative
                 return true;
             }, IntPtr.Zero);
 
+            CheckInputDeadline();
             // 2. 收集聚焦控件及其向上 3 层祖先（覆盖页内 React/AntD/MUI/WPF 下拉菜单）
             try
             {
@@ -2890,6 +3030,7 @@ namespace SkydiveNative
 
             for (int rIdx = 0; rIdx < roots.Count && sw.ElapsedMilliseconds < 180; rIdx++)
             {
+                CheckInputDeadline();
                 AutomationElementCollection items = null;
                 try
                 {
@@ -2936,7 +3077,7 @@ namespace SkydiveNative
             if (bestScore > 0 && bestCx >= 0 && bestCy >= 0)
             {
                 MoveNorm(bestCx, bestCy);
-                Thread.Sleep(15);
+                WaitInputDelay(15);
                 SendMouseClick("left", 1);
                 method = "uia_popup_click";
                 matchedName = bestName;
@@ -2946,7 +3087,7 @@ namespace SkydiveNative
             // 兜底：无 UIA 弹出项（如自绘 Canvas 下拉）时用键盘首词定位 + Enter 确认
             string prefix = target.Length > 12 ? target.Substring(0, 12) : target;
             SendUnicodeText(prefix);
-            Thread.Sleep(55);
+            WaitInputDelay(55);
             SendKeyCombo("enter");
             method = "typeahead_enter";
             matchedName = prefix;
@@ -3082,7 +3223,7 @@ namespace SkydiveNative
                         if (x >= 0 && y >= 0)
                         {
                             MoveNorm(x, y);
-                            Thread.Sleep(12);
+                            WaitInputDelay(12);
                         }
                         string btn = action == "right_click" ? "right" : (action == "middle_click" ? "middle" : GetString(req, "button", "left"));
                         int count = action == "double_click" ? 2 : Math.Max(1, Math.Min(3, GetInt(req, "count", 1)));
@@ -3108,18 +3249,18 @@ namespace SkydiveNative
                         int y2 = GetInt(req, "y2", 500);
                         int steps = Math.Max(6, Math.Min(24, GetInt(req, "steps", 12)));
                         MoveNorm(x1, y1);
-                        Thread.Sleep(15);
+                        WaitInputDelay(15);
                         SendMouseFlags(MOUSEEVENTF_LEFTDOWN, 0);
-                        Thread.Sleep(20);
+                        WaitInputDelay(20);
                         for (int i = 1; i <= steps; i++)
                         {
                             CheckTakeover();
                             int ix = x1 + (int)Math.Round((x2 - x1) * (i / (double)steps));
                             int iy = y1 + (int)Math.Round((y2 - y1) * (i / (double)steps));
                             MoveNorm(ix, iy);
-                            Thread.Sleep(8);
+                            WaitInputDelay(8);
                         }
-                        Thread.Sleep(18);
+                        WaitInputDelay(18);
                         SendMouseFlags(MOUSEEVENTF_LEFTUP, 0);
                         break;
                     }
@@ -3184,9 +3325,9 @@ namespace SkydiveNative
                                 { "ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
                             };
                         }
-                        CheckTakeover();
+                        CheckInputDeadline();
                         bool switched = ActivateExistingWindow(targetHwnd);
-                        CheckTakeover();
+                        CheckInputDeadline();
                         sw.Stop();
                         var titleSb = new StringBuilder(160);
                         GetWindowText(targetHwnd, titleSb, titleSb.Capacity);
@@ -3238,7 +3379,7 @@ namespace SkydiveNative
                                 if (imeChanged)
                                 {
                                     try { RestoreForegroundIme(imeWnd, prevImeOpen, prevConv); }
-                                    catch { if (primary == null) throw; }
+                                    catch { if (primary == null || primary.Message == "input_cancelled") throw; }
                                 }
                             }
                         }
@@ -3305,8 +3446,8 @@ namespace SkydiveNative
                         {
                             long rem = ms - waitSw.ElapsedMilliseconds;
                             if (rem <= 0) break;
-                            Thread.Sleep((int)Math.Min(25, rem));
-                            CheckTakeover();
+                            WaitInputDelay((int)Math.Min(25, rem));
+                            CheckInputDeadline();
 
                             if (!smart) continue;
 
@@ -3365,7 +3506,7 @@ namespace SkydiveNative
                                 }
                             }
                         }
-                        CheckTakeover();
+                        CheckInputDeadline();
                         sw.Stop();
                         return new Dictionary<string, object>
                         {
@@ -3380,6 +3521,7 @@ namespace SkydiveNative
                         return new Dictionary<string, object> { { "ok", false }, { "error", "unknown action: " + action } };
                 }
                 CheckTakeover();
+                CheckInputCancellation();
                 ResetMouseAnchorAfterInject(120);
             }
             finally
@@ -3446,7 +3588,7 @@ namespace SkydiveNative
                 inp[1].u.mi.dwFlags = upFlag;
                 inp[1].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
                 SendTracked(inp);
-                if (i + 1 < count) Thread.Sleep(24);
+                if (i + 1 < count) WaitInputDelay(24);
             }
         }
 
@@ -3863,7 +4005,7 @@ namespace SkydiveNative
                 {
                     CheckTypeTarget();
                     // A reopened IME may reflect a user change. Do not force it closed again.
-                    Thread.Sleep(25);
+                    WaitInputDelay(25);
                     CheckTypeTarget();
                     SendKeyCombo("enter");
                     if (imeChanged) Thread.Sleep(35);
@@ -3875,7 +4017,7 @@ namespace SkydiveNative
                 if (imeChanged)
                 {
                     try { RestoreForegroundIme(imeWnd, prevImeOpen, prevConv); }
-                    catch { if (primary == null) throw; }
+                    catch { if (primary == null || primary.Message == "input_cancelled") throw; }
                 }
             }
         }
@@ -3899,7 +4041,7 @@ namespace SkydiveNative
                 if (imeChanged)
                 {
                     try { RestoreForegroundIme(imeWnd, prevImeOpen, prevConv); }
-                    catch { if (primary == null) throw; }
+                    catch { if (primary == null || primary.Message == "input_cancelled") throw; }
                 }
             }
         }
@@ -4014,7 +4156,14 @@ namespace SkydiveNative
                 // Separate key-down and key-up with a 28ms hold (~1.7 frames at 60fps) so frame-polled
                 // game engines (Unity/Unreal/DirectInput/XNA) reliably sample the key press.
                 SendTracked(new[] { MakeKeyInput(vks[0], false) });
-                Thread.Sleep(28);
+                // The key is already down. A deadline can't undo it, but a
+                // cancellation must release it before any slow IME cleanup.
+                try { WaitInputDelay(28, true); }
+                catch (OperationCanceledException)
+                {
+                    if (!ReleaseAllInputs()) throw new OperationCanceledException("input_release_failed");
+                    throw;
+                }
                 SendTracked(new[] { MakeKeyInput(vks[0], true) });
                 return;
             }

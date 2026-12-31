@@ -48,6 +48,7 @@ public static class TakeoverBench {
             default: throw new ArgumentException(action);
         }
         CheckTakeover();
+        CheckInputCancellation();
         ResetMouseAnchorAfterInject(120);
         } finally { Interlocked.Exchange(ref _injecting, 0); }
         return new Request { { "ok", true } };
@@ -58,7 +59,7 @@ $code += @'
     static IntPtr fakeFg = new IntPtr(100), fakeFocus = new IntPtr(200);
     const uint WM_IME_CONTROL = 0, SMTO_ABORTIFHUNG = 0;
     const int IMC_GETOPENSTATUS = 1, IMC_SETOPENSTATUS = 2, IMC_GETCONVERSIONMODE = 3;
-    static bool usePaste = false, changeFocusDuringPaste = false;
+    static bool usePaste = false, changeFocusDuringPaste = false, useTrackedPaste = false;
     static IntPtr GetForegroundWindow() { return fakeFg; }
     struct GUITHREADINFO { public int cbSize; public IntPtr hwndFocus; }
     static bool queryFails, loseForeground;
@@ -79,7 +80,8 @@ $code += @'
     static bool IsFocusedControlPasswordOrConsole() { return false; }
     static bool TryPasteTextViaClipboard(string text, int settleMs) {
         if (!usePaste) return false;
-        SendKeyCombo("ctrl+v");
+        if (useTrackedPaste) SendClipboardPaste(new IntPtr(53), 9);
+        else SendKeyCombo("ctrl+v");
         Thread.Sleep(settleMs);
         if (changeFocusDuringPaste) { fakeFocus = new IntPtr(201); changeFocusDuringPaste = false; }
         return true;
@@ -111,6 +113,10 @@ $code += @'
         public class Clock { public long ToUnixTimeMilliseconds() { return nowMs; } }
     }
     static class Thread { public static void Sleep(int ms) { nowMs += ms; } }
+    static class Monitor {
+        public static bool Wait(object gate, int ms) { Thread.Sleep(ms); return false; }
+        public static void PulseAll(object gate) { }
+    }
     static Queue<WaitCallback> queue = new Queue<WaitCallback>();
     static class ThreadPool {
         public static void QueueUserWorkItem(WaitCallback work) { queue.Enqueue(work); }
@@ -150,10 +156,11 @@ $code += @'
     // Simulated OS acceptance and delivery are separate. Even a suppressed
     // event counts towards the accepted prefix, never towards observed output.
     static List<string> delivered = new List<string>();
-    static int limit = -1, calls;
+    static int limit = -1, calls, refusals;
     static Action<int, int> before, after;
     static uint SendInput(uint count, INPUT[] inputs, int size) {
         int call = ++calls;
+        if (refusals > 0) { refusals--; return 0; }
         int n = limit < 0 ? inputs.Length : Math.Min(limit, inputs.Length);
         limit = -1;
         for (int i = 0; i < n; ++i) {
@@ -198,7 +205,7 @@ $code += @'
         fakeFg = new IntPtr(100); fakeFocus = new IntPtr(200);
         fakeTid = 42; fakePid = 17; queryFails = loseForeground = false;
         focusQueryDelayMs = keyMapDelayMs = 0;
-        usePaste = changeFocusDuringPaste = false;
+        usePaste = changeFocusDuringPaste = useTrackedPaste = false;
         fakeImeWnd = new IntPtr(300); fakeImeAvailable = false; failImeSet = false; failImeRestore = false;
         fakeImeOpen = 1; fakeImeMode = 7; imeSetCalls = 0; fakeImeSetResultZero = false;
         ignoreImeSetCall = 0;
@@ -224,6 +231,121 @@ $code += @'
             {"combo", "ctrl+v"}, {"x", 200}, {"y", 300}, {"x2", 900}
         });
     }
+    static Request QueuedAct(string action, int id = 51, int guard = 41) {
+        return Command("act", new Request {
+            {"action", action}, {"id", id}, {"guardId", guard}, {"inputDeadlineMs", nowMs + 5000},
+            {"combo", "ctrl+v"}, {"text", "abc"}, {"expectedFgHandle", "100"}, {"x2", 900}
+        });
+    }
+    // Simulate the reader seeing a later cancellation while the serial worker
+    // is still busy. The serial acknowledgment is deliberately a separate step.
+    static Request ReadCancel(int id = 52, int guard = 41) {
+        var req = new Request { {"cmd", "cancel_inputs"}, {"id", id}, {"guardId", guard} };
+        ObserveInputCancel(req);
+        return req;
+    }
+    static void TestInputCancellation() {
+        foreach (string action in new [] { "key", "click", "type", "drag" }) {
+            Start();
+            Check((bool)QueuedAct(action)["ok"] && calls > 0 && Clean(),
+                "unexpired queued " + action + " sends input without cancellation");
+            Start();
+            Request cancel = ReadCancel();
+            Request result = QueuedAct(action);
+            Check(Error(result, "input_cancelled") && (bool)result["released"] &&
+                calls == 0 && Clean(), "reader blocks queued " + action + " before deadline and serial acknowledgment");
+            Request ack = Command("cancel_inputs", cancel);
+            Check((bool)ack["ok"] && (bool)ack["released"] && calls == 0 && Clean(),
+                "serial cancellation acknowledges " + action + " without synthetic input");
+        }
+        Start();
+        Request earlier = ReadCancel(48);
+        Request later = ReadCancel(52);
+        Check((bool)Command("cancel_inputs", earlier)["ok"] &&
+            Error(QueuedAct("key"), "input_cancelled") && calls == 0 && Clean(),
+            "older serial acknowledgment cannot erase a newer cancellation");
+        Check((bool)Command("cancel_inputs", later)["ok"] && (bool)QueuedAct("key", 53)["ok"] &&
+            Output == "+17,+86,-86,-17" && Clean(), "fresh action runs under the same guard after cancellation");
+        Start();
+        fakeImeAvailable = true;
+        bool releasedBeforeRestore = false;
+        after = (call, i) => {
+            if (call == 1) ReadCancel();
+            if (call == 2) releasedBeforeRestore = fakeImeOpen == 0;
+        };
+        long downAt = nowMs;
+        Request enter = Command("act", new Request {
+            {"action", "type"}, {"id", 51}, {"guardId", 41}, {"enter", true}
+        });
+        Check(Error(enter, "input_cancelled") && (bool)enter["released"] &&
+            releasedBeforeRestore && nowMs == downAt && Output == "+13,-13" && fakeImeOpen == 1 && Clean(),
+            "cancelled single key releases before IME restoration without waiting out its hold");
+        Start();
+        // Both immediate cleanup and the outer action handler try to release.
+        after = (call, i) => { if (call == 1) { ReadCancel(); refusals = 2; } };
+        Request blockedKey = Command("act", new Request {
+            {"action", "key"}, {"id", 51}, {"guardId", 41}, {"combo", "enter"}
+        });
+        Check(Error(blockedKey, "input_release_failed") && !(bool)blockedKey["released"] &&
+            Output == "+13" && IsReserved(13), "cancelled single key reports an unconfirmed release");
+        Check((bool)Command("cancel_inputs", ReadCancel(53))["ok"] && Output == "+13,-13" && Clean(),
+            "cancel retry releases the held key exactly once");
+        Start();
+        after = (call, i) => { if (call == 1 && i == 1) ReadCancel(); };
+        fakeImeAvailable = true;
+        Request text = QueuedAct("type");
+        Check(Error(text, "input_cancelled") && (bool)text["released"] && Output == "+353,-353" &&
+            fakeImeOpen == 1 && imeSetCalls == 2 && Clean(), "cancel between characters restores IME and blocks remaining text");
+        Start();
+        after = (call, i) => { if (call == 1 && i == 1) ReadCancel(); };
+        fakeImeAvailable = true; failImeRestore = true;
+        Check(Error(QueuedAct("type"), "input_ime_restore_unconfirmed") &&
+            Output == "+353,-353" && Clean(), "cancellation cannot mask a failed IME restore");
+        Start();
+        usePaste = useTrackedPaste = true;
+        after = (call, i) => { if (call == 1) ReadCancel(); };
+        Request paste = QueuedAct("type");
+        Check(Error(paste, "input_cancelled") && (bool)paste["released"] && Output == "+17,-17" && Clean(),
+            "cancel during paste releases Ctrl without sending V");
+        Start();
+        after = (call, i) => { if (call == 3) ReadCancel(); };
+        Request drag = QueuedAct("drag");
+        Check(Error(drag, "input_cancelled") && (bool)drag["released"] &&
+            Output == "move,+1,move,-1" && Clean(), "cancel during drag stops movement and releases the owned button");
+        Start();
+        after = (call, i) => { if (call == 3) ReadCancel(); };
+        before = (call, i) => { if (call == 4) Mouse(WM_LBUTTONDOWN); };
+        Request claimed = QueuedAct("drag");
+        Drain();
+        Check(Error(claimed, "input_cancelled") && Output == "move,+1,move" && Clean(),
+            "human press during cancellation cleanup suppresses synthetic button up");
+        Start();
+        Request retry = null;
+        after = (call, i) => { if (call == 3) { retry = ReadCancel(); limit = 0; } };
+        Request blocked = QueuedAct("drag");
+        Check(Error(blocked, "input_cancelled") && !(bool)blocked["released"] &&
+            Output == "move,+1,move" && IsReserved(1), "failed cancellation cleanup retains the button");
+        limit = 0;
+        Request failed = Command("cancel_inputs", retry);
+        Check(Error(failed, "input_release_failed") && !(bool)failed["released"] && IsReserved(1),
+            "serial cancellation cannot confirm a failed release");
+        Check((bool)Command("cancel_inputs", ReadCancel(53))["ok"] &&
+            (bool)Command("release_inputs", new Request())["ok"] && Output == "move,+1,move,-1" && Clean(),
+            "retry releases the owned button exactly once");
+        Start();
+        Check((bool)QueuedAct("mouse_down")["ok"] && IsReserved(1), "button held across commands before cancellation");
+        Request release = ReadCancel();
+        Check(Output == "+1" && IsReserved(1) && (bool)Command("cancel_inputs", release)["ok"] &&
+            Output == "+1,-1" && Clean(), "only serial cancellation releases a previously held button");
+        Start();
+        ReadCancel();
+        Check((bool)Arm(60)["ok"] && (bool)QueuedAct("mouse_down", 61, 60)["ok"], "replacement guard accepts new button down");
+        Request stale = ReadCancel(64, 41);
+        Check(!(bool)Command("cancel_inputs", stale)["ok"] && Output == "+1" && IsReserved(1),
+            "stale cancellation cannot release a new guard's button");
+        Check((bool)QueuedAct("mouse_up", 62, 60)["ok"] && Output == "+1,-1" && Clean(),
+            "stale cancellation cannot revoke the replacement guard's input");
+    }
     static bool Error(Request result, string error) {
         return !(bool)result["ok"] && (string)result["error"] == error;
     }
@@ -239,6 +361,7 @@ $code += @'
         });
     }
     public static string[] Run() {
+        TestInputCancellation();
         Start();
         fakeImeAvailable = true;
         IntPtr imeWnd; int imeOpen, imeMode;
