@@ -1,6 +1,6 @@
 # ⚡ dsh-skydive
 
-[简体中文](README.md) | [English](README.en.md)
+[简体中文](README.md) | [English](README.en.md) | [한국어](README.ko.md)
 
 A full-duplex, real-time Skydive-style desktop agent and OS-level voice desktop-pet plugin for **DeepSeek Harness (`dsh >= 0.2.0-rc.1`)**.
 
