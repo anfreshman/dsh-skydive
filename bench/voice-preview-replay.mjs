@@ -2,8 +2,9 @@
 // This is a virtual timing simulation. It measures whether the stale key is
 // emitted, not an end-to-end microphone, browser, or desktop result.
 //
-//   node bench/voice-preview-replay.mjs ../../outputs/skydive-v28-verified-8.json \
-//     ../../outputs/skydive-v28-verified-11.json
+// Supply trace arrays captured with bench/checkpoint-window-handoff.mjs.
+// Historical local traces are not included in this repository.
+//   node bench/voice-preview-replay.mjs <trace-8ms.json> <trace-11ms.json>
 
 import { mock } from 'node:test'
 import assert from 'node:assert/strict'

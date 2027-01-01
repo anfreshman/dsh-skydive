@@ -1,5 +1,7 @@
 # 界面切换后重新观察
 
+> 发布说明：本页包含多轮实验的历史记录。下文标为「本地记录」的结果文件未随仓库提供；可使用各节命令重新生成结果，需要历史输入的回放工具须自行提供对应数据。实验默认关闭，合成语音、脚本模型及模拟输入的结果不能代表真实麦克风、生产模型或跨应用桌面的表现。
+
 这个实验把动作批次的结束位置和界面变化关联起来。输入框连续填写可以用满已有动作上限。已识别的切换动作成为本轮最后一个动作，后续操作交给下一轮根据新画面决定。
 
 ## 启用
@@ -562,13 +564,13 @@ node bench/checkpoint-window-handoff.mjs "--voice-sensevoice=$model" --backgroun
 
 ### 虚拟时序重放
 
-从两批 v28 实际时间戳生成每组 24 次，共 216 次。仅预通知附加 0、10、15、16、20 或 32 ms 延迟时，旧键泄漏依次为 0/24、0/24、1/24、12/24、13/24、16/24。预通知全部丢失时为 16/24。预通知全部丢失且假设按钮早 100 ms 按下、请求晚 40 ms 到达时为 0/24。假设按钮在预通知时间之后 30 ms 才按下，仍有 13/24 次旧键泄漏。脚本只测内存引擎里的旧键是否派发，不测人类反应、浏览器或原生桥。见 [v29 时序回放结果](../../../outputs/skydive-v29-preview-replay.json)。
+从两批 v28 实际时间戳生成每组 24 次，共 216 次。仅预通知附加 0、10、15、16、20 或 32 ms 延迟时，旧键泄漏依次为 0/24、0/24、1/24、12/24、13/24、16/24。预通知全部丢失时为 16/24。预通知全部丢失且假设按钮早 100 ms 按下、请求晚 40 ms 到达时为 0/24。假设按钮在预通知时间之后 30 ms 才按下，仍有 13/24 次旧键泄漏。脚本只测内存引擎里的旧键是否派发，不测人类反应、浏览器或原生桥。见 v29 时序回放结果（本地记录 `skydive-v29-preview-replay.json`）。
 
 ### 离线语音与隔离 Chrome
 
 带噪合成普通话、离线 SenseVoice、脚本模型和可重排表单各 12 次，两个时间偏移共 24 次。所有 24 次按钮按下都复用了同一录音编号，服务端暂停确认均早于旧回复。偏移 8 ms 和 11 ms 时首次动作正确各 10/12，历史严格评分各 8/12，旧点击、写入和其他动作均为 0。四条因方向短句识别不稳而暂停的样本中，模拟用户明确选择方向后 4/4 都等待第 2 帧并在移动过的表单上正确写入。它们仍保留为首轮失败。
 
-同参数但不按按钮的通知丢失对照，在偏移 8 ms 时首次动作正确 4/12、旧动作 8/12，在偏移 11 ms 时首次动作正确 5/12、旧动作 7/12。该实验表明提前请求在这组样本中补上了预通知丢失窗口，不能说明真人语音或真实桌面上总能及时按到。详细结果分别见 [8 ms 主动暂停](../../../outputs/skydive-v29-press-8.json)、[11 ms 主动暂停](../../../outputs/skydive-v29-press-11.json)、[8 ms 丢失对照](../../../outputs/skydive-v29-drop.json) 和 [11 ms 丢失对照](../../../outputs/skydive-v29-drop-11.json)。
+同参数但不按按钮的通知丢失对照，在偏移 8 ms 时首次动作正确 4/12、旧动作 8/12，在偏移 11 ms 时首次动作正确 5/12、旧动作 7/12。该实验表明提前请求在这组样本中补上了预通知丢失窗口，不能说明真人语音或真实桌面上总能及时按到。详细结果分别见 8 ms 主动暂停（本地记录 `skydive-v29-press-8.json`）、11 ms 主动暂停（本地记录 `skydive-v29-press-11.json`）、8 ms 丢失对照（本地记录 `skydive-v29-drop.json`） 和 11 ms 丢失对照（本地记录 `skydive-v29-drop-11.json`）。
 
 专项暂停及 UI 测试 305/305，全量 `npm run test:isolated` 642/642。验证只使用合成语音、离线识别和隔离 Chrome。没有真人麦克风、原生 Windows/macOS 键鼠接管或跨应用操作测量，不能据此宣称达到 OpenAI Skydive。
 
@@ -618,13 +620,13 @@ npm run test:isolated
 | 取消，固定等待 | 0/200 | 29.24 | 30.82 | 31.34 |
 | 取消，唤醒等待 | 0/200 | 0.47 | 0.77 | 1.94 |
 
-两个取消组共确认释放被模拟持有的按钮 200 次，三组的后续新动作均通过（300/300）。详见 [管道结果](../../../outputs/skydive-v31-pipe.json)。
+两个取消组共确认释放被模拟持有的按钮 200 次，三组的后续新动作均通过（300/300）。详见 管道结果（本地记录 `skydive-v31-pipe.json`）。
 
-补充的真实引擎整合试验把 SkydiveEngine、JS 桥接和上述 C# 管道串在一起，使用脚本模型和模拟画面交替测试 50 次“先收到取消确认”和 50 次“语音纠偏先到”。100/100 次均先看到释放确认，再采集第 2 帧并执行新方向，旧拖拽没有继续提交，完成时没有残留按钮。每次暂停期间只发出一个取消请求。结果见 [引擎整合结果](../../../outputs/skydive-v31-engine.json)。该试验没有麦克风、真人动作或真实桌面。
+补充的真实引擎整合试验把 SkydiveEngine、JS 桥接和上述 C# 管道串在一起，使用脚本模型和模拟画面交替测试 50 次“先收到取消确认”和 50 次“语音纠偏先到”。100/100 次均先看到释放确认，再采集第 2 帧并执行新方向，旧拖拽没有继续提交，完成时没有残留按钮。每次暂停期间只发出一个取消请求。结果见 引擎整合结果（本地记录 `skydive-v31-engine.json`）。该试验没有麦克风、真人动作或真实桌面。
 
-[读取器试验](../../../outputs/skydive-v31-reader.json)复用生产读取器和串行分发器，使用内存输入与模拟释放。正常、取消、EOF、读取异常、关闭、队列满六种路径各重复 100 次，结果一致。取消时先释放，再报告旧动作取消，随后新动作正常执行。后四种异常路径也在试验中确认释放。[接管专项](../../../outputs/skydive-v31-takeover.json)通过 110/110，覆盖键鼠、文本、拖拽、焦点、输入法与释放重试。[剪贴板专项](../../../outputs/skydive-v31-clipboard.txt)通过 34/34，[隔离套件](../../../outputs/skydive-v31-isolated-tests.txt)通过 667/667。Windows 原生源码已编译。
+读取器试验（本地记录 `skydive-v31-reader.json`）复用生产读取器和串行分发器，使用内存输入与模拟释放。正常、取消、EOF、读取异常、关闭、队列满六种路径各重复 100 次，结果一致。取消时先释放，再报告旧动作取消，随后新动作正常执行。后四种异常路径也在试验中确认释放。接管专项（本地记录 `skydive-v31-takeover.json`）通过 110/110，覆盖键鼠、文本、拖拽、焦点、输入法与释放重试。剪贴板专项（本地记录 `skydive-v31-clipboard.txt`）通过 34/34，隔离套件（本地记录 `skydive-v31-isolated-tests.txt`）通过 667/667。Windows 原生源码已编译。
 
-复测时，固定等待和唤醒等待的取消确认中位数分别为 29.42 ms 和 0.43 ms，p95 分别为 30.61 ms 和 0.59 ms，最大值分别为 31.38 ms 和 5.97 ms。两种取消组依然没有提交旧输入。详见 [复测记录](../../../outputs/skydive-v31-pipe-recheck.json)。
+复测时，固定等待和唤醒等待的取消确认中位数分别为 29.42 ms 和 0.43 ms，p95 分别为 30.61 ms 和 0.59 ms，最大值分别为 31.38 ms 和 5.97 ms。两种取消组依然没有提交旧输入。详见 复测记录（本地记录 `skydive-v31-pipe-recheck.json`）。
 
 首次试验中，先收到释放确认的 50 轮共发出 100 个取消请求。改为仅在同一次连续暂停内复用确认后，该组共发出 50 个。恢复后即使接管编号没变，下次插话也要重新取消。单独的连续打断测试核对了这一点。
 
@@ -656,7 +658,7 @@ npm run test:isolated
 
 四个方向分别配 8、12、18、24 步模拟拖拽，每个组合重复五次。两组均有 20/20 次在第 2 帧按正确方向动作，均无旧拖拽提交。下表为中位数，单位为毫秒。
 
-| 指标 | [关闭](../../../outputs/skydive-v32-window-plain.json) | [开启](../../../outputs/skydive-v32-window-brake.json) |
+| 指标 | 关闭（本地记录 `skydive-v32-window-plain.json`） | 开启（本地记录 `skydive-v32-window-brake.json`） |
 | --- | ---: | ---: |
 | 收到暂停状态 | 146.75 | 69.59 |
 | 收到释放确认 | 147.22 | 70.41 |
@@ -668,13 +670,13 @@ npm run test:isolated
 
 ### 得失与反例
 
-[关闭](../../../outputs/skydive-v32-final-plain.json)和[开启](../../../outputs/skydive-v32-final-brake.json)各跑 14 个场景，每项一次。故意加入 5 步和 50 步的极端窗口。10 个方向或停止场景中，旧拖拽提交从 4 次降到 2 次。短窗口和只丢开口通知时拦住了旧动作。丢失全部通知、开口前已提交的动作仍拦不住。两组都没有执行排队的旧回车。
+关闭（本地记录 `skydive-v32-final-plain.json`）和开启（本地记录 `skydive-v32-final-brake.json`）各跑 14 个场景，每项一次。故意加入 5 步和 50 步的极端窗口。10 个方向或停止场景中，旧拖拽提交从 4 次降到 2 次。短窗口和只丢开口通知时拦住了旧动作。丢失全部通知、开口前已提交的动作仍拦不住。两组都没有执行排队的旧回车。
 
 按最终行为独立评分，关闭为 13/14，开启为 11/14。只丢开口通知时提前松手并保持暂停，未完成纠偏。「你好」也导致一次额外暂停。两组都在强制把「上」转写为「下」时按错一次。得分不能作为实际任务成功率。
 
-[音频扫描](../../../outputs/skydive-v32-audio-recheck.json)覆盖 20 个帧偏移、有无合成底噪。初版双音误触 314/640。调整双音增益差筛选并加入短程相关性判断后，单音 0/320、双音 0/640、突发白噪声 0/320。方向 160/160、停止 80/80 满足提前松手条件，无关人声也有 78/80 满足。此处只测信号筛选，不能判断说话意图，也不能推断真人语音表现。
+音频扫描（本地记录 `skydive-v32-audio-recheck.json`）覆盖 20 个帧偏移、有无合成底噪。初版双音误触 314/640。调整双音增益差筛选并加入短程相关性判断后，单音 0/320、双音 0/640、突发白噪声 0/320。方向 160/160、停止 80/80 满足提前松手条件，无关人声也有 78/80 满足。此处只测信号筛选，不能判断说话意图，也不能推断真人语音表现。
 
-[核心回归](../../../outputs/skydive-v32-core.log)通过 348/348，[隔离套件](../../../outputs/skydive-v32-isolated-tests.txt)通过 690/690。Windows 原生源码编译成功，[内存接管](../../../outputs/skydive-v32-takeover.json)通过 111/111，[读取器](../../../outputs/skydive-v32-reader.json)六条路径各 100 次通过，[模拟管道](../../../outputs/skydive-v32-pipe.json)三组各 100 次通过。
+核心回归（本地记录 `skydive-v32-core.log`）通过 348/348，隔离套件（本地记录 `skydive-v32-isolated-tests.txt`）通过 690/690。Windows 原生源码编译成功，内存接管（本地记录 `skydive-v32-takeover.json`）通过 111/111，读取器（本地记录 `skydive-v32-reader.json`）六条路径各 100 次通过，模拟管道（本地记录 `skydive-v32-pipe.json`）三组各 100 次通过。
 
 在插件目录运行，需 Windows PowerShell 5.1、中文语音和识别组件。原生回归沿用 v31 的命令。
 
@@ -705,7 +707,7 @@ Windows 方向场景重复 20 次。20/20 次在第一次方向动作前暂停�
 
 专项测试 219/219，`npm run test:isolated` 697/697，`git diff --check` 通过。没有真实麦克风、真实桌面输入或跨应用任务验证，不能据此声称已达到 OpenAI Skydive 水平。
 
-结果见 [Windows 方向确认基准](../../../outputs/skydive-v33-window-confirm.json)、[故障注入基准](../../../outputs/skydive-v33-confirm-dev.json)、[专项测试](../../../outputs/skydive-v33-targeted.txt) 和 [隔离套件](../../../outputs/skydive-v33-isolated.txt)。
+结果见 Windows 方向确认基准（本地记录 `skydive-v33-window-confirm.json`）、故障注入基准（本地记录 `skydive-v33-confirm-dev.json`）、专项测试（本地记录 `skydive-v33-targeted.txt`） 和 隔离套件（本地记录 `skydive-v33-isolated.txt`）。
 
 ```powershell
 node bench/native-cancel-voice.mjs --windows-only --drag-brake --confirm-drag
@@ -725,7 +727,7 @@ git diff --check
 
 原 14 场景另测两组，均有 2 次旧拖拽提交、1 次无关语音误暂停，7/7 次人工选择后正确恢复。`lost-all` 实际丢弃所有早期通知，开启重试后候选发送次数从 1 增至 2，仍无法赶在旧拖拽结束之前。数据不涵盖真实应用的落点和松手副作用。
 
-结果见 [故障对照关闭](../../../outputs/skydive-v34-verified-base.json)、[故障对照开启](../../../outputs/skydive-v34-verified-retry.json)、[原场景关闭](../../../outputs/skydive-v34-verified-base-dev.json)、[原场景开启](../../../outputs/skydive-v34-verified-retry-dev.json)和[隔离测试](../../../outputs/skydive-v34-isolated.txt)（712/712）。
+结果见 故障对照关闭（本地记录 `skydive-v34-verified-base.json`）、故障对照开启（本地记录 `skydive-v34-verified-retry.json`）、原场景关闭（本地记录 `skydive-v34-verified-base-dev.json`）、原场景开启（本地记录 `skydive-v34-verified-retry-dev.json`）和隔离测试（本地记录 `skydive-v34-isolated.txt`）（712/712）。
 
 ```powershell
 node bench/native-cancel-voice.mjs --drag-brake --confirm-drag --fault-matrix
@@ -750,7 +752,7 @@ npm run test:isolated
 
 另 12 次安静对照均到达 460。24 次页面结果与模拟预测一致，包含预期会误放的情形。按模拟时钟，安静时进入目标区前检查的两次请求合计多等 62 ms（窄）或 82 ms（宽）。这里假设目标边界已知、没有拖动偏移、持续语音与静音可完全分辨。最后一帧之后的插话仍可能漏掉。真实桌面、声学误判和端到端时延不在这组验证内。
 
-专项测试 7/7，通过 6–24 步与 32 种丢失组合共 608 例的早期强音检查。隔离套件 719/719。详见[时序记录](../../../outputs/skydive-v35-drag-permit-loss.json)、[浏览器回放](../../../outputs/skydive-v35-drag-browser.json)和[隔离测试](../../../outputs/skydive-v35-isolated.txt)。
+专项测试 7/7，通过 6–24 步与 32 种丢失组合共 608 例的早期强音检查。隔离套件 719/719。详见时序记录（本地记录 `skydive-v35-drag-permit-loss.json`）、浏览器回放（本地记录 `skydive-v35-drag-browser.json`）和隔离测试（本地记录 `skydive-v35-isolated.txt`）。
 
 ```powershell
 node bench/drag-permit-loss.mjs
