@@ -1,6 +1,6 @@
 # ⚡ dsh-skydive
 
-[简体中文](README.md) | [English](README.en.md)
+[简体中文](README.md) | [English](README.en.md) | [한국어](README.ko.md)
 
 面向 **DeepSeek Harness (`dsh >= 0.2.0-rc.1`)** 的全双工实时 Skydive 桌面智能体与系统级语音桌宠原生插件。
 
