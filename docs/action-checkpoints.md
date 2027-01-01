@@ -734,3 +734,27 @@ node bench/native-cancel-voice.mjs --drag-brake --confirm-drag
 node bench/native-cancel-voice.mjs --drag-brake --confirm-drag --candidate-retry
 npm run test:isolated
 ```
+
+## v35 · 中断拖拽后的实际落点
+
+这一轮只做离线时序模拟和独立 Chrome 页面回放，没有改动正在执行的输入逻辑。模拟从按下鼠标开始，比较仅靠通知、松手前检查、最后一步与松手前分别检查、进入已知目标区与松手前分别检查四种策略。每次请求都要求收到请求后开始的一整帧 20 ms 静音，回复限定本次守卫、拖拽、阶段和请求时间，只能使用一次。默认单程 4 ms，回复到达时采样已结束超过 12 ms 则拒绝，52 ms 超时。断流或失联也会触发松手，即使周围安静也可能误停。
+
+用 18 步从横坐标 100 拖至 460。模拟从按下时开始持续说话，五种早期通知都丢失。隔离 Chrome 按模拟步数执行鼠标事件，用页面命中检测和物件最终位置确认提交。每种组合回放一次。
+
+| 策略 | 窄目标（±4） | 宽目标（±30） | 任意位置松手都提交 |
+| --- | --- | --- | --- |
+| 仅靠通知 | 460 提交 | 460 提交 | 460 提交 |
+| 仅松手前检查 | 460 提交 | 460 提交 | 460 提交 |
+| 最后一步和松手前检查 | 440 松手，退回起点 | 440 提交 | 440 提交 |
+| 进入目标区和松手前检查 | 440 松手，退回起点 | 420 松手，退回起点 | 440 提交 |
+
+另 12 次安静对照均到达 460。24 次页面结果与模拟预测一致，包含预期会误放的情形。按模拟时钟，安静时进入目标区前检查的两次请求合计多等 62 ms（窄）或 82 ms（宽）。这里假设目标边界已知、没有拖动偏移、持续语音与静音可完全分辨。最后一帧之后的插话仍可能漏掉。真实桌面、声学误判和端到端时延不在这组验证内。
+
+专项测试 7/7，通过 6–24 步与 32 种丢失组合共 608 例的早期强音检查。隔离套件 719/719。详见[时序记录](../../../outputs/skydive-v35-drag-permit-loss.json)、[浏览器回放](../../../outputs/skydive-v35-drag-browser.json)和[隔离测试](../../../outputs/skydive-v35-isolated.txt)。
+
+```powershell
+node bench/drag-permit-loss.mjs
+node bench/drag-permit-browser.mjs
+node --test test/drag-permit-loss.test.mjs
+npm run test:isolated
+```
