@@ -239,7 +239,7 @@ test('Voice E2E over HTTP: pet assets + barge-in + SenseVoice WAV + semantic ret
     ],
   })
 
-  const plugin = apply(host.ctx, { root, native: fakeNative })
+  const plugin = apply(host.ctx, { root, native: fakeNative, prewarmOnLoad: false })
   await plugin.ready
 
   const server = http.createServer((req, res) => host.routes[0].handler(req, res))
@@ -573,6 +573,7 @@ test('External Omni native input_audio WAV pass-through formats DashScope vs vLL
   const plugin = apply(host.ctx, {
     root,
     native: fakeNative,
+    prewarmOnLoad: false,
     mode: 'external',
     externalBaseUrl: `http://127.0.0.1:${omniPort}/v1`,
     externalModel: 'qwen3-omni-flash',

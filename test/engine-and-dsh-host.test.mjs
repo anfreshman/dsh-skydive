@@ -150,7 +150,7 @@ test('DSH host contract: enforces reasoningEffort=off (thinking disabled), strea
     ],
   })
 
-  const plugin = apply(host.ctx, { root, native: fakeNative })
+  const plugin = apply(host.ctx, { root, native: fakeNative, prewarmOnLoad: false })
   await plugin.ready
 
   assert.deepEqual([...host.tools.keys()].sort(), ['skydive_observe', 'skydive_run', 'skydive_status', 'skydive_stop'])
